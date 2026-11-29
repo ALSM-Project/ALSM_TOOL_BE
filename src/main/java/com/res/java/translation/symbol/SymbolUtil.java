@@ -2549,7 +2549,8 @@ public class SymbolUtil {
 			if (strValues.length() >= 2 && (strValues.startsWith("\"") && strValues.endsWith("\"")
 					|| strValues.startsWith("'") && strValues.endsWith("'")))
 				strValues = strValues.substring(1, strValues.length() - 1);
-			if (isNumeric(strValues))
+			boolean isOctalRisk = (strValues.startsWith("0") && strValues.length() > 1 && !strValues.startsWith("0."));
+			if (isNumericJavaType(getJavaType1(child)) && isNumeric(strValues) && !isOctalRisk)
 				strRet = "set" + child.getJavaName2() + "(" + strValues + ");";
 			else
 				// A backslash or double quote inside the literal must be escaped in the Java string.

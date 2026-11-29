@@ -1659,7 +1659,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 			paragraphOrder.add(paragraphProps.getJavaName1());
 
 		if(paragraphProps.isAlteredParagraph()) {//Altered Go To
-			sourceLst.add("CobolMethod "+paragraphProps.getJavaName1()+"Altered__=null;");
+			sourceLst.add("private int "+paragraphProps.getJavaName1()+"Altered__=-1;");
 		}
 		
 		if(paragraphProps.isConsolidateParagraph()&&!paragraphProps.isGotoTarget()) {
@@ -1695,11 +1695,11 @@ public class Cobol2Java extends DepthFirstVisitor {
 			paragraphMethods.add(paragraphProps.getJavaName1());
 			sourceLst.add("public void " + paragraphProps.getJavaName1() + "() {");
 			sourceLst.add("tab()");
-			if (paragraphProps.isAlteredParagraph()) {// Not Altered
-				/* TuNT1
-				sourceLst.add("if(" + paragraphProps.getJavaName1() + "Altered__!=null)");
-				sourceLst.add("\treturn " + paragraphProps.getJavaName1() + "Altered__;");
-				TuNT1 */
+			if (paragraphProps.isAlteredParagraph()) {
+				sourceLst.add("if (" + paragraphProps.getJavaName1() + "Altered__ >= 0) {");
+				sourceLst.add("\tif (!goTo__(" + paragraphProps.getJavaName1() + "Altered__)) run__(" + paragraphProps.getJavaName1() + "Altered__);");
+				sourceLst.add("\treturn;");
+				sourceLst.add("}");
 			}
 			n.nodeChoice1.accept(this);
 			/*
@@ -1720,7 +1720,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 			nodeseq.elementAt(0).accept(this);
 			SymbolProperties alt= procedureProps;
 			nodeseq.elementAt(3).accept(this);
-			sourceLst.add(alt.getJavaName1()+"Altered__="+procedureProps.getJavaName1()+";");
+			sourceLst.add(alt.getJavaName1()+"Altered__=P__"+procedureProps.getJavaName1()+";");
 		}
 	}
 

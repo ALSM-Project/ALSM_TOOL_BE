@@ -62,6 +62,10 @@ final class ProjectScaffold {
 			Path target = outputDir.resolve(path.startsWith("dot-") ? "." + path.substring(4) : path);
 			if (path.equals("pom.xml")) {
 				content = content.replace(PLACEHOLDER_ARTIFACT, artifact).replace(PLACEHOLDER, xml(projectName));
+				String javaVer = System.getProperty("targetJavaVersion", System.getenv("TARGET_JAVA_VERSION") != null ? System.getenv("TARGET_JAVA_VERSION") : "17");
+				if ("21".equals(javaVer) || "17".equals(javaVer)) {
+					content = content.replace("<java.version>17</java.version>", "<java.version>" + javaVer + "</java.version>");
+				}
 				content = withDatabaseDrivers(content);
 			} else if (path.equals("src/main/resources/application.yml")) {
 				content = content.replace(PLACEHOLDER_ARTIFACT, artifact)
