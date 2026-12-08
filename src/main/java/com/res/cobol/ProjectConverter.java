@@ -39,8 +39,10 @@ public class ProjectConverter {
 	private final String basePackage;
 	private final boolean scaffold;
 	private final boolean verifyBuild;
-	/** Lower-case names (PROGRAM-ID, file name with or without extension) of the only programs to translate; empty = all. */
+	/** Legacy selectors match a PROGRAM-ID or filename case-insensitively. */
 	private java.util.Set<String> only = new java.util.HashSet<String>();
+	/** Relative source paths match exactly and preserve the queued source identity. */
+	private final java.util.Set<String> onlyFiles = new java.util.HashSet<String>();
 
 	ProjectConverter(Main main, String projectRoot, String outputDir, String basePackage, boolean scaffold,
 			boolean verifyBuild) {
@@ -59,18 +61,29 @@ public class ProjectConverter {
 	 */
 	void setOnly(java.util.Collection<String> names) {
 		only = new java.util.HashSet<String>();
-		for (String name : names)
-			if (name != null && !name.trim().isEmpty())
-				only.add(name.trim().toLowerCase(Locale.ROOT));
+		onlyFiles.clear();
+		for (String name : names) {
+			if (name == null || name.trim().isEmpty())
+				continue;
+			String selector = name.trim().replace('\\', '/');
+			if (selector.contains("/"))
+				onlyFiles.add(selector);
+			else
+				only.add(selector.toLowerCase(Locale.ROOT));
+		}
 	}
 
 	private boolean selected(ProjectIndex.ProgramInfo info) {
-		if (only.isEmpty())
+		if (only.isEmpty() && onlyFiles.isEmpty())
 			return true;
 		String file = info.file.getFileName().toString().toLowerCase(Locale.ROOT);
 		int dot = file.lastIndexOf('.');
-		return only.contains(info.programId.toLowerCase(Locale.ROOT)) || only.contains(file)
+		return onlyFiles.contains(sourceFile(info)) || only.contains(info.programId.toLowerCase(Locale.ROOT)) || only.contains(file)
 				|| (dot > 0 && only.contains(file.substring(0, dot)));
+	}
+
+	private String sourceFile(ProjectIndex.ProgramInfo info) {
+		return sourceRoot.relativize(info.file.toAbsolutePath().normalize()).toString().replace('\\', '/');
 	}
 
 	/** Returns 0 when the run completed (even if some programs failed), 1 when it could not start. */
@@ -86,8 +99,15 @@ public class ProjectConverter {
 		try {
 			return run(sourceRoot);
 		} finally {
+			long cleanupStart = System.nanoTime();
 			deleteQuietly(sourceRoot);
+			timing("javaCleanup", cleanupStart);
 		}
+	}
+
+	private static void timing(String phase, long start) {
+		if ("true".equals(System.getenv("ALSM_PERFORMANCE_LOG")))
+			System.out.println("ALSM_PERF " + phase + " " + (System.nanoTime() - start) / 1_000_000.0);
 	}
 
 	/** Copies the COBOL files of the project into workRoot, normalizing each one. */
@@ -160,10 +180,13 @@ public class ProjectConverter {
 
 	private int run(Path workRoot) throws IOException {
 		this.sourceRoot = workRoot;
+		long phaseStart = System.nanoTime();
 		int rewritten = normalizeInto(workRoot);
+		timing("javaNormalize", phaseStart);
 		System.out.println("Normalized " + rewritten + " file(s) (CICS blocks, separators, empty sentences)");
 
 		System.out.println("Pass 1: indexing " + projectRoot);
+		phaseStart = System.nanoTime();
 		ProjectIndex index = ProjectIndex.scan(workRoot, Main.getExplicitCharset());
 		// Stand-ins for system copybooks a project never ships (CICS, DB2); a real one wins.
 		Path systemDir = workRoot.resolve(".alsm-system-copybooks");
@@ -178,6 +201,7 @@ public class ProjectConverter {
 			systemCopybooks.add(stub.getKey());
 		}
 		Main.setProjectIndex(index);
+		timing("javaIndex", phaseStart);
 		System.out.println("  " + index.getProgramFiles().size() + " program file(s), " + index.getCopybookFiles().size()
 				+ " copybook(s), " + index.getPrograms().size() + " PROGRAM-ID(s)");
 		for (String warning : index.getWarnings())
@@ -193,15 +217,36 @@ public class ProjectConverter {
 		Files.createDirectories(javaRoot);
 
 		System.out.println("Pass 2: translating");
+		phaseStart = System.nanoTime();
+		List<ProjectIndex.ProgramInfo> selected = new ArrayList<ProjectIndex.ProgramInfo>();
+		Map<String, Integer> folderCounts = new java.util.HashMap<String, Integer>();
+		for (ProjectIndex.ProgramInfo info : index.getPrograms().values()) {
+			if (selected(info)) {
+				selected.add(info);
+				folderCounts.merge(folderName(info.programId), 1, Integer::sum);
+			}
+		}
 		List<Outcome> outcomes = new ArrayList<Outcome>();
-		for (Map.Entry<String, ProjectIndex.ProgramInfo> entry : index.getPrograms().entrySet())
-			if (selected(entry.getValue()))
-				outcomes.add(translate(entry.getValue(), javaRoot, programPackage));
-		if (!only.isEmpty() && outcomes.isEmpty())
+		for (ProjectIndex.ProgramInfo info : selected) {
+			String folder = folderName(info.programId);
+			if (folderCounts.get(folder) > 1) {
+				Outcome collision = new Outcome();
+				collision.programId = info.programId;
+				collision.file = sourceFile(info);
+				collision.message = "Programs selected for this run share Java output folder: " + folder;
+				outcomes.add(collision);
+			} else {
+				outcomes.add(translate(info, javaRoot, programPackage));
+			}
+		}
+		if (!only.isEmpty() && onlyFiles.isEmpty() && outcomes.isEmpty())
 			throw new CobolTranslationException("No program of the project matches -only " + only);
+		timing("translate", phaseStart);
 
 		if (scaffold) {
+			phaseStart = System.nanoTime();
 			writeScaffold(outcomes);
+			timing("scaffold", phaseStart);
 			if (verifyBuild && verifyBuild(index, outcomes, javaRoot, programPackage))
 				writeScaffold(outcomes);// the default job may have become a stub
 		}
@@ -209,7 +254,19 @@ public class ProjectConverter {
 		for (Outcome outcome : outcomes)
 			if (outcome.success)
 				ok++;
-		writeReport(index, outcomes);
+		phaseStart = System.nanoTime();
+		List<String> warnings = warnings(index);
+		writeReport(outputDir, index, outcomes, warnings);
+		if (!onlyFiles.isEmpty()) {
+			for (Outcome outcome : outcomes) {
+				if (!outcome.success)
+					continue;
+				Path reportDir = outputDir.resolve("program-reports").resolve(folderName(outcome.programId));
+				Files.createDirectories(reportDir);
+				writeReport(reportDir, index, java.util.Collections.singletonList(outcome), warnings);
+			}
+		}
+		timing("report", phaseStart);
 		System.out.println("Converted " + ok + " of " + outcomes.size() + " program(s). Report: "
 				+ outputDir.resolve("conversion_report.md"));
 		if (scaffold)
@@ -317,8 +374,7 @@ public class ProjectConverter {
 		Outcome outcome = new Outcome();
 		outcome.programId = info.programId;
 		// Paths in the report are the project's own: the normalized copy keeps the same layout.
-		outcome.file = sourceRoot.toAbsolutePath().normalize().relativize(info.file.toAbsolutePath().normalize())
-				.toString().replace('\\', '/');
+		outcome.file = sourceFile(info);
 		outcome.subprogram = info.isSubprogram();
 		Path programDir = javaRoot.resolve(programPackage.replace('.', File.separatorChar)).resolve(folderName(info.programId));
 		System.out.println("  " + info.programId + " (" + outcome.file + ")");
@@ -328,6 +384,8 @@ public class ProjectConverter {
 			// The translator writes into whatever output directory is set when a class file is opened.
 			RESConfig.getInstance().setOutputDir(programDir.toString() + File.separator);
 			main.translateProgram(info.file.toFile());
+			if (onlyFiles.contains(outcome.file) && !Main.getMissingCopybooks().isEmpty())
+				throw new CobolTranslationException("Unresolved COPY statement", info.file.toString(), -1);
 			completeOutput(programDir, info);
 			outcome.javaFiles = countJava(programDir);
 			if (outcome.javaFiles == 0)
@@ -669,8 +727,8 @@ public class ProjectConverter {
 		return new ArrayList<String>(all);
 	}
 
-	private void writeReport(ProjectIndex index, List<Outcome> outcomes) throws IOException {
-		List<String> warnings = warnings(index);
+	private void writeReport(Path reportDir, ProjectIndex index, List<Outcome> outcomes, List<String> warnings)
+			throws IOException {
 		int ok = 0;
 		for (Outcome o : outcomes)
 			if (o.success)
@@ -702,7 +760,9 @@ public class ProjectConverter {
 				continue;
 			j.append(first ? "\n" : ",\n").append("    {\"programId\": ").append(json(o.programId)).append(", \"file\": ")
 					.append(json(o.file)).append(", \"role\": ").append(json(o.subprogram ? "subprogram" : "main"))
-					.append(", \"javaFiles\": ").append(o.javaFiles).append("}");
+					.append(", \"javaFiles\": ").append(o.javaFiles)
+					.append(", \"outputDirectory\": ").append(json("src/main/java/" + basePackage.replace('.', '/')
+							+ "/jobs/" + folderName(o.programId))).append("}");
 			first = false;
 		}
 		j.append(first ? "],\n" : "\n  ],\n");
@@ -731,7 +791,7 @@ public class ProjectConverter {
 			first = false;
 		}
 		j.append("]\n}\n");
-		Files.write(outputDir.resolve("conversion_report.json"), j.toString().getBytes(StandardCharsets.UTF_8));
+		Files.write(reportDir.resolve("conversion_report.json"), j.toString().getBytes(StandardCharsets.UTF_8));
 
 		StringBuilder m = new StringBuilder("# COBOL conversion report\n\n");
 		m.append("- Project: `").append(projectRoot).append("`\n");
@@ -742,7 +802,9 @@ public class ProjectConverter {
 		m.append("- Files normalized before parsing (CICS blocks, separators): ").append(normalizationChanges.size())
 				.append("; the original statements stay as comments in the normalized source\n");
 		m.append("- Converted completely: **").append(ok).append(" of ").append(outcomes.size()).append("**\n");
-		m.append("- Failed (a stub was written for each): ").append(outcomes.size() - ok).append("\n\n");
+		boolean failuresHaveStubs = outcomes.stream().filter(o -> !o.success).allMatch(o -> o.javaFiles > 0);
+		m.append(failuresHaveStubs ? "- Failed (a stub was written for each): " : "- Failed: ")
+				.append(outcomes.size() - ok).append("\n\n");
 		m.append("## Converted programs\n\n");
 		if (ok == 0)
 			m.append("None.\n");
@@ -774,6 +836,6 @@ public class ProjectConverter {
 			for (String w : warnings)
 				m.append("- ").append(w).append("\n");
 		}
-		Files.write(outputDir.resolve("conversion_report.md"), m.toString().getBytes(StandardCharsets.UTF_8));
+		Files.write(reportDir.resolve("conversion_report.md"), m.toString().getBytes(StandardCharsets.UTF_8));
 	}
 }

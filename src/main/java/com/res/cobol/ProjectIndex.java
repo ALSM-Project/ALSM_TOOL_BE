@@ -90,6 +90,7 @@ public class ProjectIndex {
 	 */
 	public static ProjectIndex scan(Path root, Charset charset) throws IOException {
 		final ProjectIndex index = new ProjectIndex(root.toAbsolutePath().normalize(), charset);
+		final Map<Path, ProgramInfo> discovered = new java.util.HashMap<Path, ProgramInfo>();
 		Files.walkFileTree(index.root, new SimpleFileVisitor<Path>() {
 			@Override
 			public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
@@ -102,7 +103,7 @@ public class ProjectIndex {
 
 			@Override
 			public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-				index.classify(file);
+				index.classify(file, discovered);
 				return FileVisitResult.CONTINUE;
 			}
 
@@ -113,8 +114,11 @@ public class ProjectIndex {
 			}
 		});
 		Collections.sort(index.programFiles);
-		for (Path program : index.programFiles)
-			index.analyse(program);
+		for (Path program : index.programFiles) {
+			ProgramInfo info = discovered.get(program);
+			if (info != null)
+				index.registerProgram(info);
+		}
 		index.linkCalls();
 		return index;
 	}
@@ -146,15 +150,18 @@ public class ProjectIndex {
 	 * copybook when it has neither: what it holds decides, not its extension. A copybook folder
 	 * often keeps its members as .COB, which used to index them as programs.
 	 */
-	private void classify(Path file) {
+	private void classify(Path file, Map<Path, ProgramInfo> discovered) {
 		String ext = extensionOf(file);
 		boolean programName = PROGRAM_EXTENSIONS.contains(ext);
 		boolean copybookName = COPYBOOK_EXTENSIONS.contains(ext) || (ext.isEmpty() && inCopybookFolder(file));
 		if (!programName && !copybookName)
 			return;
 		boolean program;
+		String source = null;
 		try {
-			program = holdsProgram(file);
+			List<String> lines = SourceEncoding.lines(file, charset);
+			source = activeSource(lines);
+			program = hasProgramHeader(source) || hasProgramHeader(freeFormSource(lines));
 		} catch (IOException e) {
 			warnings.add("Cannot read " + file + ": " + e.getMessage());
 			program = programName; // unreadable: keep what the name says
@@ -168,19 +175,13 @@ public class ProjectIndex {
 			programFiles.add(file);
 			register(sourceByName, baseOf(file), file);
 			register(sourceByName, file.getFileName().toString(), file);
+			if (source != null)
+				discovered.put(file, analyse(file, source));
 		} else {
 			copybookFiles.add(file);
 			register(copybooks, baseOf(file), file);
 			register(copybooks, file.getFileName().toString(), file);
 		}
-	}
-
-	/** True when the code of the file (comment lines left out) opens a program. */
-	private boolean holdsProgram(Path file) throws IOException {
-		// Decoded the way the run decodes everything (-encoding, else UTF-8 or MS932 by content)
-		// and never strictly: a stray byte of a Shift-JIS comment must not decide what the file is.
-		List<String> lines = SourceEncoding.lines(file, charset);
-		return hasProgramHeader(activeSource(lines)) || hasProgramHeader(freeFormSource(lines));
 	}
 
 	private static boolean hasProgramHeader(String code) {
@@ -232,11 +233,6 @@ public class ProjectIndex {
 		map.put(key, file);
 	}
 
-	/** Source text without comment lines, so a commented-out CALL is not counted. */
-	private String readActiveSource(Path file) throws IOException {
-		return activeSource(SourceEncoding.lines(file, charset));
-	}
-
 	private static String activeSource(List<String> lines) {
 		StringBuilder out = new StringBuilder();
 		for (String line : lines) {
@@ -257,14 +253,9 @@ public class ProjectIndex {
 		return out.toString();
 	}
 
-	private void analyse(Path file) {
-		try {
-			String source = readActiveSource(file);
+	private ProgramInfo analyse(Path file, String source) {
 			Matcher id = PROGRAM_ID.matcher(source);
 			String programId = id.find() ? id.group(1) : baseOf(file);
-			if (programs.containsKey(programId.toUpperCase(Locale.ROOT)))
-				warnings.add("PROGRAM-ID " + programId + " is defined in " + root.relativize(programs.get(programId.toUpperCase(Locale.ROOT)).file)
-						+ " and again in " + root.relativize(file));
 			ProgramInfo info = new ProgramInfo(file, programId);
 			Matcher call = STATIC_CALL.matcher(source);
 			while (call.find())
@@ -275,10 +266,14 @@ public class ProjectIndex {
 				if (!word.equals("STATIC") && !word.equals("DYNAMIC"))
 					info.dynamicCall = true;
 			}
-			programs.put(programId.toUpperCase(Locale.ROOT), info);
-		} catch (IOException e) {
-			warnings.add("Cannot read " + file + ": " + e.getMessage());
-		}
+			return info;
+	}
+
+	private void registerProgram(ProgramInfo info) {
+		ProgramInfo previous = programs.put(info.programId.toUpperCase(Locale.ROOT), info);
+		if (previous != null)
+			warnings.add("PROGRAM-ID " + info.programId + " is defined in " + root.relativize(previous.file)
+					+ " and again in " + root.relativize(info.file));
 	}
 
 	private void linkCalls() {
