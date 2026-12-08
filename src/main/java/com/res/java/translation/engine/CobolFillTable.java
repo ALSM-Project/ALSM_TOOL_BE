@@ -2504,6 +2504,10 @@ public class CobolFillTable extends DepthFirstVisitor {
 		return thiz;
 	}
 
+	public static void resetProgram() {
+		thiz = null;
+	}
+
 	@Override
 	public void visit(CallStatement n) {
 		props=null;

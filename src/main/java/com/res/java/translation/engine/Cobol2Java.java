@@ -4622,6 +4622,18 @@ public class Cobol2Java extends DepthFirstVisitor {
 		if(thiz==null) thiz=new Cobol2Java();
 		return thiz;
 	}
+
+	public static void resetProgram() {
+		thiz = null;
+		taskletList.clear();
+		sourceLst.clear();
+		sourceLstFirst.clear();
+		strMainFunction = null;
+		paragraphOrder.clear();
+		paragraphMethods.clear();
+		level88Getters.clear();
+		procedureUsing.clear();
+	}
 	//QuyTV
 	//print tasklet declare
 	public static void printTaskletDeclare(ArrayList<String> headerLst,ArrayList<String> classLst,

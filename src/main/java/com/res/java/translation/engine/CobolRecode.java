@@ -58,6 +58,10 @@ public class CobolRecode extends DepthFirstVisitor {
 		if(thiz==null) thiz = new CobolRecode(); 
 		return thiz;
 	}
+
+	public static void resetProgram() {
+		thiz = null;
+	}
 	
 	private Stack<Boolean> nextStatementDead = new Stack<Boolean>();
 	private boolean lastStatementDead=false;

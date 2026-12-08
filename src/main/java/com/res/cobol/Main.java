@@ -120,7 +120,9 @@ public class Main {
 	}
 
 	public static void main(String[] args) {
-
+		if ("true".equals(System.getenv("ALSM_PERFORMANCE_LOG")))
+			System.out.println("ALSM_PERF jvmStartup " + java.lang.management.ManagementFactory
+					.getRuntimeMXBean().getUptime());
 		Main instance = new Main();
 		int code = 0;
 
@@ -310,6 +312,16 @@ public class Main {
 	 * program.
 	 */
 	public void translateProgram(File source) throws IOException {
+		// Keep project metadata and engine configuration, but start each translation with the
+		// same visitor and naming state as an independent JVM invocation.
+		SymbolTable.clear();
+		SymbolTable.tempVariablesMark = 0;
+		SymbolTable.paragraphMark = 0;
+		SymbolTable.duplicateJavaNameMark = 0;
+		com.res.java.util.NameUtil.nameMark = 1;
+		CobolFillTable.resetProgram();
+		CobolRecode.resetProgram();
+		Cobol2Java.resetProgram();
 		File temp = java.nio.file.Files.createTempFile(
 				"cobol-" + Thread.currentThread().getId() + "-" + java.util.UUID.randomUUID() + "-", ".pre").toFile();
 		try {
@@ -713,7 +725,7 @@ public class Main {
 
 	private static void displayProgramUsageAndExit() {
 		System.out.println("\nUsage: java -jar akaBatch-1.0.jar -project <cobol-folder> -odir <output-folder>"
-				+ " [-basePackage jp.co.alsm.batch] [-encoding MS932] [-I dir;dir] [-only prog,prog] [-scaffold [-noverify]] [-fixed|-free]");
+				+ " [-basePackage jp.co.alsm.batch] [-encoding MS932] [-I dir;dir] [-only prog,relative/path.cbl] [-scaffold [-noverify]] [-fixed|-free]");
 		System.out.println("\t-project folder\t: converts every program of the folder (copybooks found anywhere in it).");
 		System.out.println("  -only names: with -project, translates just these programs (PROGRAM-ID or file name, comma separated);");
 		System.out.println("               the whole folder is still indexed, so copybooks and calls resolve as in a full run.");
