@@ -123,6 +123,27 @@ public class Main {
 		if ("true".equals(System.getenv("ALSM_PERFORMANCE_LOG")))
 			System.out.println("ALSM_PERF jvmStartup " + java.lang.management.ManagementFactory
 					.getRuntimeMXBean().getUptime());
+		System.exit(run(args));
+	}
+
+	/**
+	 * Executes a single COBOL-to-Java translation run without terminating the JVM.
+	 * Used by both the CLI entrypoint and {@link WarmServer}.
+	 */
+	public static int run(String[] args) {
+		RESConfig.getInstance().loadDefaults();
+		context = new RESContext();
+		preprocessor = new Preprocessor();
+		sourceCharset = java.nio.charset.StandardCharsets.UTF_8;
+		explicitCharset = null;
+		projectIndex = null;
+		includeDirs.clear();
+		projectMode = false;
+		headerLst = null;
+		classLst = null;
+		fileLst = null;
+		SourceEncoding.takeFallbacks();
+
 		Main instance = new Main();
 		int code = 0;
 
@@ -212,8 +233,7 @@ public class Main {
 				.println("Done in " + Math.round((System.currentTimeMillis() - instance.startClock) / 1000) + "s.\r\n");
 		// The only exit left, and only to report failure to the caller: nothing below this point
 		// (translator, preprocessor, file helpers) ends the process any more.
-		if (code != 0)
-			System.exit(code);
+		return code;
 	}
 
 	public void execute(String fileName) {

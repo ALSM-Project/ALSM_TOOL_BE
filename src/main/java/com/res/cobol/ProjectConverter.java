@@ -494,7 +494,7 @@ public class ProjectConverter {
 			String type;
 			if (pic.contains("X") || pic.contains("A"))
 				type = "String";
-			else if (pic.contains("V"))
+			else if (pic.contains("V") || pic.contains("."))
 				type = "BigDecimal";
 			else
 				type = digits(pic) > 9 ? "long" : "int";
@@ -557,10 +557,10 @@ public class ProjectConverter {
 		return s.toString();
 	}
 
-	/** Number of digit positions in a numeric picture: 9(8) is 8, S999V99 is 5. */
+	/** Number of digit positions in a numeric or numeric-edited picture: 9(8) is 8, S999V99 is 5, Z(12) is 12. */
 	private static int digits(String pic) {
 		int count = 0;
-		java.util.regex.Matcher m = java.util.regex.Pattern.compile("9\\((\\d+)\\)|9").matcher(pic);
+		java.util.regex.Matcher m = java.util.regex.Pattern.compile("[9Z*$]\\((\\d+)\\)|[9Z*$]").matcher(pic);
 		while (m.find())
 			count += m.group(1) == null ? 1 : Integer.parseInt(m.group(1));
 		return count;

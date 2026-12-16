@@ -9,9 +9,11 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PipedWriter;
 import java.io.PrintWriter;
+import java.io.StringReader;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Stack;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -20,6 +22,35 @@ import com.res.common.StringTokenizerExCustom;
 import com.res.java.lib.RunTimeUtil;
 
 public class Preprocessor {
+	private static final int COPYBOOK_CACHE_MAX_ENTRIES = 1000;
+	private static final ConcurrentHashMap<String, String> COPYBOOK_CACHE = new ConcurrentHashMap<String, String>();
+
+	private static BufferedReader openCachedCopybookReader(File file, Charset explicitCharset) throws IOException {
+		String key = file.getCanonicalPath() + "|" + file.lastModified() + "|" + file.length()
+				+ "|" + (explicitCharset != null ? explicitCharset.name() : "auto");
+		String cached = COPYBOOK_CACHE.get(key);
+		if (cached != null) {
+			return new BufferedReader(new StringReader(cached));
+		}
+		StringBuilder sb = new StringBuilder((int) Math.min(Math.max(file.length(), 256L), 1024L * 1024L));
+		BufferedReader reader = new BufferedReader(SourceEncoding.reader(file, explicitCharset));
+		try {
+			char[] buf = new char[4096];
+			int n;
+			while ((n = reader.read(buf)) != -1) {
+				sb.append(buf, 0, n);
+			}
+		} finally {
+			reader.close();
+		}
+		String content = sb.toString();
+		if (COPYBOOK_CACHE.size() >= COPYBOOK_CACHE_MAX_ENTRIES) {
+			COPYBOOK_CACHE.clear();
+		}
+		COPYBOOK_CACHE.putIfAbsent(key, content);
+		return new BufferedReader(new StringReader(content));
+	}
+
 	/**
 	 * Indicates that the input format is fixed - this is the standard ANSI format,
 	 * inspired by punched cards. Each line must have exactly 80 characters.
@@ -225,7 +256,7 @@ public class Preprocessor {
 		output.println("# " + 1 + " \"" + copyClass.copyName + "\"  ");
 
 		try {
-			input = new BufferedReader(SourceEncoding.reader(copyClass.copy_file, Main.getExplicitCharset()));
+			input = openCachedCopybookReader(copyClass.copy_file, Main.getExplicitCharset());
 			preprocessMainline();
 		} catch (Exception ex) {
 			System.err.println("IO Exception while processing COPY line " + line_number + " " + line);
@@ -376,7 +407,7 @@ public class Preprocessor {
 		output.println("# " + 1 + " \"" + copyClass.copyName + "\"  ");
 
 		try {
-			input = new BufferedReader(SourceEncoding.reader(copyClass.copy_file, Main.getExplicitCharset()));
+			input = openCachedCopybookReader(copyClass.copy_file, Main.getExplicitCharset());
 			preprocessMainline();
 		} catch (Exception ex) {
 			System.err.println("IO Exception while processing COPY line " + line_number + " " + line);

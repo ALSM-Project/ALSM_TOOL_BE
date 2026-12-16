@@ -3944,7 +3944,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 		if(fileProps.isFileOpenedIO()) {
 			declConditions+=",3";
 		}
-		if(props.isFileOpenedExtend()) {
+		if(fileProps.isFileOpenedExtend()) {
 			declConditions+=",4";
 		}
 		sourceLst.add("} catch(InvalidKeyException ike) {");
@@ -4012,6 +4012,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 		}
 		
 		printFileStatus(fileProps);
+		n.nodeOptional2.accept(this);
 		String declConditions=fileProps.getDataName();
 		if(fileProps.isFileOpenedOutput()) {
 			declConditions+=",2";
@@ -4045,27 +4046,28 @@ public class Cobol2Java extends DepthFirstVisitor {
 		doTry();
 		n.fileName.accept(this);
 		if(props==null) return;
+		SymbolProperties fileProps=props;
 		String arg="";
-		if(!props.isIndexedFile())
-			arg=NameUtil.getJavaName((SymbolProperties)props.getOtherData2(), false);
-		sourceLst.add(props.getJavaName1()+".delete("+arg+");");
+		if(!fileProps.isIndexedFile())
+			arg=NameUtil.getJavaName((SymbolProperties)fileProps.getOtherData2(), false);
+		sourceLst.add(fileProps.getJavaName1()+".delete("+arg+");");
+		printFileStatus(fileProps);
 		n.nodeOptional2.accept(this);
-		printFileStatus(props);
-		String declConditions=props.getDataName();
-		if(props.isFileOpenedOutput()) {
+		String declConditions=fileProps.getDataName();
+		if(fileProps.isFileOpenedOutput()) {
 			declConditions+=",2";
 		}
-		if(props.isFileOpenedIO()) {
+		if(fileProps.isFileOpenedIO()) {
 			declConditions+=",3";
 		}
-		if(props.isFileOpenedExtend()) {
+		if(fileProps.isFileOpenedExtend()) {
 			declConditions+=",4";
 		}
 		sourceLst.add("backTab()");
 		sourceLst.add("} catch(InvalidKeyException e) {");
 		sourceLst.add("tab()");
 		exceptionPrintStackTrace("e");
-		printFileStatus(props);
+		printFileStatus(fileProps);
 		if(n.nodeOptional1.present())
 			n.nodeOptional1.accept(this);
 		else
@@ -4074,7 +4076,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 		sourceLst.add("} catch(java.io.IOException e) {");
 		sourceLst.add("tab()");
 		exceptionPrintStackTrace("e");
-		printFileStatus(props);
+		printFileStatus(fileProps);
 		sourceLst.add("backTab()");
 		sourceLst.add("}");
 	}
