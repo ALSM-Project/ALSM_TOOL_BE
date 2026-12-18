@@ -1820,8 +1820,25 @@ public class SymbolUtil {
 			constructorsLst.add(value);
 	}
 
+	/** The first WORKING-STORAGE item after a walk over an FD's records, or null. */
+	private SymbolProperties continueAfterFileRecords(SymbolProperties start) {
+		SymbolProperties file = start.getParent();
+		if (file == null || file.getType() != SymbolConstants.FILE)
+			return null;
+		SymbolProperties program = file.getParent();
+		while (program != null && !program.isProgram())
+			program = program.getParent();
+		if (program == null || program.getChildren() == null)
+			return null;
+		for (SymbolProperties child : program.getChildren())
+			if (child.isData() && (child.getLevelNumber() == 1 || child.getLevelNumber() == 77))
+				return child;
+		return null;
+	}
+
 	private void printModelAttrs(SymbolProperties props,boolean programScope) {
 		SymbolProperties tmpSymProp = props;
+		boolean continuedFromFile = false;
 		varLst.add("tab()");
 		constructorsLst.add("tab()");
 		if (!constructorsLst1.isEmpty()) {
@@ -1895,6 +1912,14 @@ public class SymbolUtil {
 				}
 			}
 			tmpSymProp = tmpSymProp.getSibling();
+			// The walk started at a FILE SECTION record (01 IDX-REC under FD IDX-FILE) and ran out
+			// of that file's records: carry on with WORKING-STORAGE, whose items end at RETURN-CODE
+			// where the Model is written. A program whose WORKING-STORAGE has no group used to get
+			// no Model at all, so its FD records were missing (model.getIdxRec() did not compile).
+			if (tmpSymProp == null && !continuedFromFile) {
+				continuedFromFile = true;
+				tmpSymProp = continueAfterFileRecords(props);
+			}
 		}
 		bFlag = true;
 		//20210901 Update S
@@ -2211,6 +2236,14 @@ public class SymbolUtil {
 	}
 	private void printOccursNestedChild(SymbolProperties props) {
 		for (SymbolProperties child : props.getChildren()) {
+			// A condition-name is a getter on the Tasklet (SELECT-OK(I)), not an item of the
+			// element: it used to get String accessors of its own in the Model, at length 0.
+			if (child.getLevelNumber() == 88) {
+				Cobol2Java.getInstance().doOne88(child);
+				continue;
+			}
+			if (child.getLevelNumber() == 66)
+				continue;
 			if(child.isOccurs()) {
 				// A table inside an element of the table (P237-TEIBL OCCURS 5 > P237-SOSKI
 				// OCCURS 700): its items take one index per dimension.
@@ -2227,7 +2260,8 @@ public class SymbolUtil {
 			}
 			int start = idx;
 			methodLst=printSetGetVar(child,methodLst,true);
-			if (child.hasChildren()) {
+			print88sOf(child);
+			if (hasDataChildren(child)) {
 				// A group's items lie inside it: they start where the group starts, and what follows
 				// the group starts after it (counting both shifted TBL-DENN1 past TBL-DEND1's items).
 				idx = start;
@@ -2246,14 +2280,19 @@ public class SymbolUtil {
 		ArrayList<Integer> dims = new ArrayList<Integer>(strides);
 		dims.add(occurs.getLength());
 		addDimensionAccessors(occurs, table, dims, start);
-		if (occurs.hasChildren())
+		print88sOf(occurs);
+		if (hasDataChildren(occurs))
 			printNestedOccursItems(occurs, table, dims, start);
 	}
 
 	private void printNestedOccursItems(SymbolProperties group, String table, ArrayList<Integer> dims, int start) {
 		int at = start;
 		for (SymbolProperties child : group.getChildren()) {
-			if (child.getLevelNumber() == 88 || child.getLevelNumber() == 66)
+			if (child.getLevelNumber() == 88) {
+				Cobol2Java.getInstance().doOne88(child);
+				continue;
+			}
+			if (child.getLevelNumber() == 66)
 				continue;
 			if (child.isOccurs()) {
 				printNestedOccurs(child, table, dims, at);
@@ -2261,7 +2300,8 @@ public class SymbolUtil {
 				continue;
 			}
 			addDimensionAccessors(child, table, dims, at);
-			if (child.hasChildren())
+			print88sOf(child);
+			if (hasDataChildren(child))
 				printNestedOccursItems(child, table, dims, at);
 			at += child.getLength();
 		}
@@ -2281,7 +2321,7 @@ public class SymbolUtil {
 			offset.append("index").append(d).append(" * ").append(dims.get(d)).append(" + ");
 		}
 		offset.append(start);
-		String type = item.hasChildren() ? "String" : getJavaType1(item);
+		String type = hasDataChildren(item) ? "String" : getJavaType1(item);
 		addIndexedAccessors(methodLst, item, getName(item.getJavaName2()), type, table, params.toString(),
 				args.toString(), offset.toString(), item.getLength());
 	}
@@ -2485,12 +2525,34 @@ public class SymbolUtil {
 	/** Length expression of the group being written when it ends in OCCURS DEPENDING ON. */
 	private String odoLength;
 
+	/**
+	 * Whether the item is a group: it has items of its own. Condition-names (88) and RENAMES (66)
+	 * under it do not make it one - PIC X OCCURS 7 with 88 SELECT-OK is still one byte per
+	 * element, read and written as its picture says.
+	 */
+	static boolean hasDataChildren(SymbolProperties item) {
+		if (!item.hasChildren()) return false;
+		for (SymbolProperties child : item.getChildren())
+			if (child.getLevelNumber() != 88 && child.getLevelNumber() != 66)
+				return true;
+		return false;
+	}
+
+	/** The condition-names of an item inside a table: getters on the Tasklet taking its subscripts. */
+	private static void print88sOf(SymbolProperties item) {
+		if (!item.hasChildren()) return;
+		for (SymbolProperties child : item.getChildren())
+			if (child.getLevelNumber() == 88)
+				Cobol2Java.getInstance().doOne88(child);
+	}
+
 	private void occursShori(SymbolProperties child) {
 		// Write for var
 		//idx =0;
 		recordLst = printVar(child, recordLst);
 		recordContr=printConstructor(child,recordContr,idx,child.getLength()*child.getMaxOccursInt()+idx);
-		if (child.hasChildren()) {
+		print88sOf(child);
+		if (hasDataChildren(child)) {
 			// getTbS() / setTbS(String) work on the whole table (group moves); TB-S(I) is one
 			// element, read and written through getTbS(i - 1) / setTbS(i - 1, value).
 			methodLst=printSetGetVar(child,methodLst,false);
@@ -2506,7 +2568,7 @@ public class SymbolUtil {
 			String counter = NameUtil.getJavaName(child.getDependingOnOccurs(), false).replaceFirst("^model\\.", "");
 			odoLength = idx + " + " + child.getLength() + " * Math.max(0, jp.co.alsm.config.CallSupport.asInt(" + counter + "))";
 		}
-		if (child.hasChildren()) {
+		if (hasDataChildren(child)) {
 			// The items are addressed in the table's own Record (which already starts where the
 			// table does), from the start of one element: WKA-ZENME(I) read 78 bytes past the table.
 			int tableStart = idx;
@@ -2544,6 +2606,13 @@ public class SymbolUtil {
 		String strRet="";
 		ArrayList<SymbolProperties.CoupleValue> arrayValues = child.getValues();
 		if (arrayValues != null) {
+			// VALUE LOW-VALUES / HIGH-VALUES of an alphanumeric item: its x'00' / x'FF' bytes. The
+			// symbol table keeps them as Integer.MIN_VALUE / MAX_VALUE, which used to be stored as
+			// the text "-2147483648".
+			String figurative = arrayValues.get(0).value1.figurative;
+			if (figurative != null && !isNumericJavaType(getJavaType1(child)))
+				return "set" + child.getJavaName2() + "(jp.co.alsm.helper.CobolFunction."
+						+ ("HIGH".equals(figurative) ? "highValues" : "lowValues") + "());";
 			String strValues = (String) arrayValues.get(0).value1.toString();
 			// A COBOL literal may be quoted with ' or "; the Java string literal adds its own quotes.
 			if (strValues.length() >= 2 && (strValues.startsWith("\"") && strValues.endsWith("\"")

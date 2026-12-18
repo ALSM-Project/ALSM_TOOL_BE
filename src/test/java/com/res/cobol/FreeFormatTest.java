@@ -151,4 +151,33 @@ class FreeFormatTest {
 			assertFalse(java.contains(">>"), java);
 		}
 	}
+
+	@Test
+	void aFileWithACodeLinePastColumn80IsFreeFormatWithoutTheDirective() {
+		// ACCTVIEW: written in the fixed-format columns, compiled with cobc -free, literals past column 72.
+		String longDisplay = "           DISPLAY '|  MA TAI KHOAN | TRANG THAI |   SO DU ($)   |  HAN MUC ($)  |  HET HAN   |'";
+		String text = join("       IDENTIFICATION DIVISION.", "       PROCEDURE DIVISION.", longDisplay, "");
+		assertTrue(FreeFormat.cannotBeFixed(text));
+		String out = FreeFormat.toFixed(text).source;
+		for (String line : lines(out))
+			assertTrue(line.length() <= 72, line);
+		assertTrue(out.contains("-    '"), "the literal is not continued:\n" + out);
+	}
+
+	@Test
+	void sequenceNumbersAndLongCommentsStayFixedFormat() {
+		String text = join("000100 IDENTIFICATION DIVISION.                                         SEQ00100",
+				"      * a comment that some editor let run on far past the sequence area of the line .....",
+				"       PROGRAM-ID. P.",
+				"               10 SQLWARN10          PIC X(1).                                                   ", "");
+		assertFalse(FreeFormat.cannotBeFixed(text));
+		assertSame(text, FreeFormat.toFixed(text).source);
+	}
+
+	@Test
+	void minusFreeMakesEveryFileFreeFormat() {
+		String text = join("identification division.", "program-id. P.", "");
+		String[] out = lines(FreeFormat.toFixed(text, true).source);
+		assertEquals("       identification division.", out[0]);
+	}
 }
