@@ -63,6 +63,8 @@ public class CobolFillTable extends DepthFirstVisitor {
 	private  String lastTokenString=null;
 	private  int fillerMark = 0;
 	private  int usage=CobolSymbol.DISPLAY;
+	/** The entry being read has its own USAGE clause (else it takes its group's, see visit(DataDescriptionEntry)). */
+	private boolean usageGiven=false;
 	private  boolean doLiteral;
 	private  boolean firstParagraph=true;
 	private  boolean doQualified = false;
@@ -540,10 +542,17 @@ public class CobolFillTable extends DepthFirstVisitor {
 			default:
 					lit="0";break;
 		}
-		if(doLiteral)
+		int which=n.nodeChoice.which;
+		String figurative=which==5||which==6?"HIGH":which==7||which==8?"LOW":null;
+		if(doLiteral) {
+			// The figurative constant is the whole value only when nothing came before it.
+			boolean alone=literal.literal.length()==0;
 			literal.literal.append(lit);
-		else
+			literal.figurative=alone?figurative:null;
+		} else {
 			literal=new ExpressionString(lit);
+			literal.figurative=figurative;
+		}
 	}
 	private ArrayList<SymbolProperties> filesToPostProcess = new ArrayList<SymbolProperties>();
 
@@ -671,6 +680,7 @@ public class CobolFillTable extends DepthFirstVisitor {
 			return;
 		isStatementInError=false;
 		usage=CobolSymbol.DISPLAY;
+		usageGiven=false;
 		
 		props = new SymbolProperties();
 
@@ -783,6 +793,14 @@ public class CobolFillTable extends DepthFirstVisitor {
         } 
 		
 		
+		// USAGE on a group applies to every elementary numeric item under it that does not give its
+		// own (01 COMP3-VARIABLES COMP-3. 05 WS-TOTAL PIC S9(9)V99. is packed decimal).
+		if(!usageGiven&&parent!=null&&pictureString!=null&&pictureString.toUpperCase().indexOf('9')>=0
+				&&pictureString.toUpperCase().indexOf('X')<0&&pictureString.toUpperCase().indexOf('A')<0) {
+			int inherited=parent.getDataUsage();
+			if(inherited==20||inherited==30||inherited==CobolSymbol.BINARY||inherited==CobolSymbol.PACKED_DECIMAL)
+				usage=inherited;
+		}
 		//do the symbol table and level stack
 		props.setDataUsage((short)usage);
 		if(props.isFloatingPoint()) {
@@ -1421,6 +1439,7 @@ public class CobolFillTable extends DepthFirstVisitor {
 
 	@Override
 	public void visit(DataUsageClause n) {
+		usageGiven=true;
 	
 		switch(n.nodeChoice.which) {
 		case 3://Comp-2
