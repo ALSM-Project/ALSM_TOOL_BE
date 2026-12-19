@@ -80,6 +80,24 @@
 	</build>
 
 	<profiles>
+        <!-- Use the compiler's correctness warnings as a CI gate without changing the Java 8 target. -->
+        <profile>
+            <id>ci</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-compiler-plugin</artifactId>
+                        <configuration>
+                            <failOnWarning>true</failOnWarning>
+                            <compilerArgs>
+                                <arg>-Xlint:empty,finally,-options</arg>
+                            </compilerArgs>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
 		<!-- mvn test -Pcorpus: only the corpus tests, none excluded. -->
 		<profile>
 			<id>corpus</id>
