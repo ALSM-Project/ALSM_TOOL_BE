@@ -1,11 +1,14 @@
 package com.res.cobol;
 
+import com.res.cobol.cics.CicsCommand;
+import com.res.cobol.cics.CicsCommandRegistry;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -47,12 +50,16 @@ public final class CicsNormalizer {
 		public final List<Change> changes;
 		public final boolean needsSupportCopybook;
 		public final Map<String, String> hoists;
+		public final List<CicsCommand> cicsCommands;
 
-		Result(String source, List<Change> changes, boolean needsSupportCopybook, Map<String, String> hoists) {
+		Result(String source, List<Change> changes, boolean needsSupportCopybook, Map<String, String> hoists,
+				List<CicsCommand> cicsCommands) {
 			this.source = source;
 			this.changes = changes;
 			this.needsSupportCopybook = needsSupportCopybook;
 			this.hoists = hoists;
+			this.cicsCommands = cicsCommands == null ? Collections.<CicsCommand>emptyList()
+					: Collections.unmodifiableList(new ArrayList<CicsCommand>(cicsCommands));
 		}
 	}
 
@@ -1186,6 +1193,8 @@ public final class CicsNormalizer {
 		removeIsolationClauses(working, changes);
 		expandParenthesizedComparisons(working, changes);
 		rewriteTrimFunction(working, changes);
+		rewriteNumvalCFunctions(working, changes);
+		rewriteSetAddressOf(working, changes);
 		rewriteLevel78Constants(working, changes);
 
 		// Code areas joined with '\n', so a block spanning lines is one match and a stream offset
@@ -1206,44 +1215,45 @@ public final class CicsNormalizer {
 
 		List<String> output = new ArrayList<String>();
 		Map<String, String> hoistDecls = new TreeMap<String, String>();
+		List<CicsCommand> cicsCommands = new ArrayList<CicsCommand>();
 		int cursor = 0;
 		Matcher m = BLOCK.matcher(stream);
 		while (m.find()) {
 			int[] start = locate(lineStart, m.start());
 			int[] end = locate(lineStart, m.end());
-			Rewrite rewrite = rewriteCommand(m.group(1));
-			if (rewrite == null)
+			String body = m.group(1);
+			if (isSyntheticCicsToken(body)) {
 				continue;
+			}
 			for (; cursor < start[0]; cursor++)
 				output.add(working.get(cursor));
 			String prefix = slice(areas.get(start[0]), 0, start[1]);
 			String suffix = slice(areas.get(end[0]), end[1], Integer.MAX_VALUE);
-			for (int l = start[0]; l <= end[0]; l++)
+			StringBuilder origBlock = new StringBuilder();
+			for (int l = start[0]; l <= end[0]; l++) {
+				if (l > start[0])
+					origBlock.append('\n');
+				origBlock.append(working.get(l));
 				output.add(commentOut(working.get(l)));
-
-			StringBuilder lead = new StringBuilder(prefix.trim());
-			for (Hoist h : rewrite.hoists) {
-				hoistDecls.put(h.temp, h.pic);
-				if (lead.length() > 0)
-					lead.append(' ');
-				lead.append("MOVE ").append(h.expr).append(" TO ").append(h.temp);
 			}
+
+			String cmdId = CicsCommandRegistry.nextId();
+			CicsCommand cmd = parseCicsCommand(cmdId, body, start[0] + 1, origBlock.toString());
+			CicsCommandRegistry.register(cmd);
+			cicsCommands.add(cmd);
+
 			int indent = prefix.trim().isEmpty() ? start[1] : prefix.length() - prefix.replaceAll("^\\s+", "").length();
-			if (lead.length() > 0)
-				output.addAll(layout(lead.toString(), indent, 0));
+			String lead = prefix.trim();
+			if (!lead.isEmpty())
+				output.addAll(layout(lead, indent, 0));
 			String tail = suffix.trim();
 			String tailText = tail.startsWith(".") ? tail : tail.isEmpty() ? "" : " " + tail;
-			if (rewrite.replaced) {
-				output.addAll(layout(rewrite.statement + tailText, indent, 0));
-			} else {
-				// The preprocessor turns "EXEC" on the EXEC CICS line into "EXEC-CICS" (END-EXEC
-				// included) and the line grows by 5 columns, so END-EXEC goes on its own line and the
-				// first line keeps room for that growth.
-				output.addAll(layout(rewrite.statement, indent, "EXEC-CICS".length() - "EXEC".length()));
-				output.addAll(layout("END-EXEC" + tailText, indent, 0));
-			}
-			for (String[] n : rewrite.notes)
-				changes.add(new Change(n[0], start[0] + 1, n[1]));
+			// Emit a minimal grammar-safe EXEC CICS LOAD token carrying cmdId; Cobol2Java resolves cmdId
+			// from CicsCommandRegistry and generates the full typed CICS Java implementation.
+			output.addAll(layout("EXEC CICS LOAD PROGRAM('" + cmdId + "')", indent, "EXEC-CICS".length() - "EXEC".length()));
+			output.addAll(layout("END-EXEC" + tailText, indent, 0));
+			changes.add(new Change("CICS_COMMAND_PRESERVED", start[0] + 1,
+					"Preserved EXEC CICS " + cmd.getOperation() + " as " + cmdId));
 			cursor = end[0] + 1;
 		}
 		for (; cursor < working.size(); cursor++)
@@ -1264,7 +1274,118 @@ public final class CicsNormalizer {
 				}
 			}
 		}
-		return new Result(String.join(eol, output), changes, needsSupport, hoistDecls);
+		return new Result(String.join(eol, output), changes, needsSupport, hoistDecls, cicsCommands);
+	}
+
+	private static boolean isSyntheticCicsToken(String body) {
+		if (body == null)
+			return false;
+		String normalized = body.replaceAll("\\s+", " ").trim().toUpperCase(Locale.ROOT);
+		return normalized.matches("LOAD\\s+PROGRAM\\s*\\(\\s*'CICS\\d+'\\s*\\)");
+	}
+
+	private static CicsCommand parseCicsCommand(String id, String body, int sourceLine, String originalSource) {
+		List<Option> parsed = parseOptions(body);
+		Map<String, String> options = new LinkedHashMap<String, String>();
+		Set<String> flags = new LinkedHashSet<String>();
+		for (int i = 0; i < parsed.size(); i++) {
+			Option o = parsed.get(i);
+			String name = OPTION_ALIASES.containsKey(o.name) ? OPTION_ALIASES.get(o.name) : o.name;
+			if (o.arg == null) {
+				flags.add(name);
+			} else {
+				options.put(name, o.arg);
+			}
+		}
+		String verb = parsed.isEmpty() ? "UNKNOWN" : parsed.get(0).name;
+		String second = parsed.size() > 1 ? parsed.get(1).name : "";
+		CicsCommand.OperationType op = classifyOperation(verb, second, options, flags);
+		return new CicsCommand(id, op, verb + (second.isEmpty() ? "" : " " + second),
+				sourceLine, originalSource, options, flags);
+	}
+
+	private static CicsCommand.OperationType classifyOperation(
+			String verb, String second, Map<String, String> options, Set<String> flags) {
+		switch (verb) {
+		case "SEND":
+			if (options.containsKey("MAP")) return CicsCommand.OperationType.SEND_MAP;
+			if (flags.contains("CONTROL")) return CicsCommand.OperationType.SEND_CONTROL;
+			return CicsCommand.OperationType.SEND_TEXT;
+		case "RECEIVE":
+			return options.containsKey("MAP") ? CicsCommand.OperationType.RECEIVE_MAP : CicsCommand.OperationType.UNKNOWN;
+		case "READ": return CicsCommand.OperationType.READ;
+		case "WRITE": return CicsCommand.OperationType.WRITE;
+		case "REWRITE": return CicsCommand.OperationType.REWRITE;
+		case "DELETE": return CicsCommand.OperationType.DELETE;
+		case "STARTBR": return CicsCommand.OperationType.STARTBR;
+		case "READNEXT": return CicsCommand.OperationType.READNEXT;
+		case "READPREV": return CicsCommand.OperationType.READPREV;
+		case "ENDBR": return CicsCommand.OperationType.ENDBR;
+		case "RETURN": return CicsCommand.OperationType.RETURN;
+		case "XCTL": return CicsCommand.OperationType.XCTL;
+		case "LINK": return CicsCommand.OperationType.LINK;
+		case "LOAD": return CicsCommand.OperationType.LOAD;
+		case "READQ": return CicsCommand.OperationType.READQ;
+		case "WRITEQ": return CicsCommand.OperationType.WRITEQ;
+		case "DELETEQ": return CicsCommand.OperationType.DELETEQ;
+		case "SYNCPOINT":
+			return flags.contains("ROLLBACK") ? CicsCommand.OperationType.ROLLBACK : CicsCommand.OperationType.SYNCPOINT;
+		case "ROLLBACK": return CicsCommand.OperationType.ROLLBACK;
+		case "ASSIGN": return CicsCommand.OperationType.ASSIGN;
+		case "ASKTIME": return CicsCommand.OperationType.ASKTIME;
+		case "FORMATTIME": return CicsCommand.OperationType.FORMATTIME;
+		case "HANDLE":
+			if (flags.contains("AID")) return CicsCommand.OperationType.HANDLE_AID;
+			if (flags.contains("CONDITION")) return CicsCommand.OperationType.HANDLE_CONDITION;
+			return CicsCommand.OperationType.UNKNOWN;
+		case "IGNORE": return CicsCommand.OperationType.IGNORE_CONDITION;
+		case "ABEND": return CicsCommand.OperationType.ABEND;
+		case "INQUIRE": return CicsCommand.OperationType.INQUIRE;
+		case "ADDRESS": return CicsCommand.OperationType.ADDRESS;
+		case "START": return CicsCommand.OperationType.START;
+		case "RETRIEVE": return CicsCommand.OperationType.RETRIEVE;
+		default: return CicsCommand.OperationType.UNKNOWN;
+		}
+	}
+
+	public static final String NUMVALC_MARKER = "ALSM$NUMVALC";
+	public static final String TEST_NUMVALC_MARKER = "ALSM$TESTNUMVALC";
+	private static final Pattern NUMVALC_CALL = Pattern.compile("(?i)\\bFUNCTION\\s+(TEST-NUMVAL-C|NUMVAL-C)\\s*\\(");
+	private static final Pattern SET_ADDRESS_OF = Pattern.compile("(?i)^(\\s*)SET\\s+ADDRESS\\s+OF\\s+.*$");
+
+	private static void rewriteNumvalCFunctions(List<String> lines, List<Change> changes) {
+		for (int i = 0; i < lines.size(); i++) {
+			String area = codeArea(lines.get(i));
+			Matcher m = NUMVALC_CALL.matcher(area);
+			if (!m.find())
+				continue;
+			StringBuffer out = new StringBuffer();
+			m.reset();
+			while (m.find()) {
+				String fn = m.group(1).toUpperCase(Locale.ROOT);
+				String marker = fn.startsWith("TEST-") ? TEST_NUMVALC_MARKER : NUMVALC_MARKER;
+				m.appendReplacement(out, Matcher.quoteReplacement("FUNCTION REVERSE(\"" + marker + "\", "));
+			}
+			m.appendTail(out);
+			String rewritten = out.toString();
+			if (rewritten.length() <= CODE_END - CODE_START) {
+				lines.set(i, withArea(lines.get(i), rewritten));
+				changes.add(new Change("INTRINSIC_FUNCTION_REWRITTEN", i + 1, "Rewrote FUNCTION NUMVAL-C/TEST-NUMVAL-C"));
+			}
+		}
+	}
+
+	private static void rewriteSetAddressOf(List<String> lines, List<Change> changes) {
+		for (int i = 0; i < lines.size(); i++) {
+			String area = codeArea(lines.get(i));
+			Matcher m = SET_ADDRESS_OF.matcher(area);
+			if (!m.matches())
+				continue;
+			String indent = m.group(1);
+			String tail = area.trim().endsWith(".") ? "." : "";
+			lines.set(i, withArea(lines.get(i), indent + "CONTINUE" + tail));
+			changes.add(new Change("UNSUPPORTED_POINTER_SET", i + 1, "SET ADDRESS OF pointer statement neutralized"));
+		}
 	}
 
 	private static int[] locate(int[] lineStart, int pos) {

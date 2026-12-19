@@ -646,11 +646,23 @@ public class Cobol2Java extends DepthFirstVisitor {
 													int argsAt=litC.literal.indexOf("(");
 													String arguments=argsAt<0?"()":litC.literal.substring(argsAt);
 													String function=SymbolConstants.getFunction(idx);
-					// FUNCTION TRIM(x) reaches here as REVERSE(marker, x) (CicsNormalizer.rewriteTrimFunction).
+					// FUNCTION TRIM/NUMVAL-C/TEST-NUMVAL-C reach here as REVERSE(marker, x).
 					String trimMarker="(\""+com.res.cobol.CicsNormalizer.TRIM_MARKER+"\",";
+					String numvalCMarker="(\""+com.res.cobol.CicsNormalizer.NUMVALC_MARKER+"\",";
+					String testNumvalCMarker="(\""+com.res.cobol.CicsNormalizer.TEST_NUMVALC_MARKER+"\",";
 					if(function.equals("reverse")&&arguments.startsWith(trimMarker)) {
 						function="trim";
 						arguments="("+arguments.substring(trimMarker.length());
+					} else if(function.equals("reverse")&&arguments.startsWith(numvalCMarker)) {
+						function="numvalC";
+						arguments="("+arguments.substring(numvalCMarker.length());
+						litC.type = CobolSymbol.BIGDECIMAL;
+						expressionType = CobolSymbol.BIGDECIMAL;
+					} else if(function.equals("reverse")&&arguments.startsWith(testNumvalCMarker)) {
+						function="testNumvalC";
+						arguments="("+arguments.substring(testNumvalCMarker.length());
+						litC.type = CobolSymbol.INTEGER;
+						expressionType = CobolSymbol.INTEGER;
 					}
 													// HIGH-VALUES / LOW-VALUES travel through the same table.
 													if(function.equals("Constant.MAX_VALUE")) function="highValues";
@@ -764,65 +776,32 @@ public class Cobol2Java extends DepthFirstVisitor {
 
 	@Override
 	public void visit(ExecCicsStatement n) {
-		sourceLst.add("//TODO CICS");
-		switch (n.nodeChoice1.which) {
-		case 0:
-			sourceLst.add("//TODO Send Cics");
-			break;
-		case 1:
-			sourceLst.add("//TODO Send Text Cics");
-			break;
-		case 2:
-			sourceLst.add("//TODO Send Control Cics");
-			break;
-		case 3:
-			sourceLst.add("//TODO ReadQ Cics");
-			break;
-		case 4:
-			sourceLst.add("//TODO WriteQ Cics");
-			break;
-		case 5:
-			sourceLst.add("//TODO DeleteQ Cics");
-			break;
-		case 6:
-			sourceLst.add("//TODO Return Cics");
-			break;
-		case 7:
-			sourceLst.add("//TODO Link Cics");
-			break;
-		case 8:
-			sourceLst.add("//TODO Load Cics");
-			break;
-		case 9:
-			sourceLst.add("//TODO Read File Cics");
-			break;
-		case 10:
-			sourceLst.add("//TODO Read Prev File Cics");
-			break;
-		case 11:
-			sourceLst.add("//TODO Delete File Cics");
-			break;
-		case 12:
-			sourceLst.add("//TODO Receive Map Cics");
-			break;
-		case 13:
-			sourceLst.add("//TODO Inquire Cics");
-			break;
-		case 14:
-			sourceLst.add("//TODO EndBR Cics");
-			break;
-		case 15:
-			sourceLst.add("//TODO Handle Cics");
-			break;
-		case 16:
-			sourceLst.add("//TODO Xctl Cics");
-			break;
-		case 17:
-			sourceLst.add("//TODO Ignore Cics");
-			break;			
-		default:
-			break;
+		if (n.nodeChoice1 != null && n.nodeChoice1.which == 8 && n.nodeChoice1.choice instanceof LoadCICS) {
+			LoadCICS load = (LoadCICS) n.nodeChoice1.choice;
+			if (load.programCICS != null && load.programCICS.nodeChoice != null
+					&& load.programCICS.nodeChoice.choice instanceof Literal) {
+				String token = extractLiteralText((Literal) load.programCICS.nodeChoice.choice);
+				com.res.cobol.cics.CicsCommand cmd = com.res.cobol.cics.CicsCommandRegistry.resolveToken(token);
+				if (cmd != null) {
+					com.res.cobol.cics.CicsCommandRegistry.recordForCurrentProgram(cmd);
+					com.res.cobol.cics.CicsCodeGenerator.generate(cmd, sourceLst);
+					return;
+				}
+			}
 		}
+		sourceLst.add("// UNSUPPORTED CICS (raw statement without normalizer metadata)");
+	}
+
+	private static String extractLiteralText(Literal lit) {
+		if (lit == null || lit.nodeChoice == null || lit.nodeChoice.choice == null) {
+			return null;
+		}
+		if (lit.nodeChoice.choice instanceof NodeToken) {
+			return ((NodeToken) lit.nodeChoice.choice).tokenImage;
+		}
+		java.io.StringWriter sw = new java.io.StringWriter();
+		lit.accept(new com.res.cobol.visitor.TreeDumper(sw));
+		return sw.toString().trim();
 	}
 
 	private  void initExpressionType() {
@@ -3749,10 +3728,34 @@ public class Cobol2Java extends DepthFirstVisitor {
 		props=fileProps.getChildren().get(0);
 		if(props.getLevelNumber()!=1) return;
 		doTry();
-		// The runtime FileRecord hands back the next record as text; it is stored into the
-		// file's record through the same accessor every other MOVE uses. (The original library
-		// bound a record to the file and read into it; FileRecord has no such binding.)
-		String assign=NameUtil.getJavaName(props,true).replace("%0",fileProps.getJavaName1()+".readRecord()");
+		// Determine whether this READ is keyed (RANDOM/DYNAMIC without NEXT, or explicit KEY IS)
+		// vs sequential (SEQUENTIAL access or READ ... NEXT).
+		String readCall = fileProps.getJavaName1() + ".readRecord()";
+		SymbolProperties keyProps = null;
+		if (n.nodeOptional3.present()) {
+			SymbolProperties savedProps = props;
+			props = null;
+			((NodeSequence) n.nodeOptional3.node).elementAt(2).accept(this);
+			keyProps = props;
+			props = savedProps;
+		} else if (!n.nodeOptional.present()
+				&& (fileProps.isRandomAccess() || fileProps.isDynamicAccess())
+				&& fileProps.getOtherData2() instanceof SymbolProperties) {
+			keyProps = (SymbolProperties) fileProps.getOtherData2();
+		}
+		if (keyProps != null) {
+			SymbolProperties keyRecord = keyProps;
+			while (keyRecord.getParent() != null && keyRecord.getParent().getType() == SymbolConstants.DATA
+					&& keyRecord.getLevelNumber() != 1)
+				keyRecord = keyRecord.getParent();
+			String keyStr = "String.valueOf(" + NameUtil.getJavaName(keyProps, false) + "),"
+					+ String.valueOf(keyProps.getOffset() - keyRecord.getOffset()) + ","
+					+ String.valueOf(keyProps.getLength());
+			readCall = fileProps.getJavaName1() + ".readByKey(" + keyStr + ")";
+		}
+		// The runtime FileRecord hands back the record as text; it is stored into the
+		// file's record through the same accessor every other MOVE uses.
+		String assign=NameUtil.getJavaName(props,true).replace("%0", readCall);
 		sourceLst.add(assign+";");
 		if(n.nodeOptional2.present()) {
 			saveProps=props;props=null;
@@ -4048,9 +4051,23 @@ public class Cobol2Java extends DepthFirstVisitor {
 		if(props==null) return;
 		SymbolProperties fileProps=props;
 		String arg="";
-		if(!fileProps.isIndexedFile())
+		String deleteCall = fileProps.getJavaName1()+".delete("+arg+");";
+		if(!fileProps.isIndexedFile()) {
 			arg=NameUtil.getJavaName((SymbolProperties)fileProps.getOtherData2(), false);
-		sourceLst.add(fileProps.getJavaName1()+".delete("+arg+");");
+			deleteCall = fileProps.getJavaName1()+".delete("+arg+");";
+		} else if ((fileProps.isRandomAccess() || fileProps.isDynamicAccess())
+				&& fileProps.getOtherData2() instanceof SymbolProperties) {
+			SymbolProperties keyProps = (SymbolProperties) fileProps.getOtherData2();
+			SymbolProperties keyRecord = keyProps;
+			while (keyRecord.getParent() != null && keyRecord.getParent().getType() == SymbolConstants.DATA
+					&& keyRecord.getLevelNumber() != 1)
+				keyRecord = keyRecord.getParent();
+			String keyStr = "String.valueOf(" + NameUtil.getJavaName(keyProps, false) + "),"
+					+ String.valueOf(keyProps.getOffset() - keyRecord.getOffset()) + ","
+					+ String.valueOf(keyProps.getLength());
+			deleteCall = fileProps.getJavaName1()+".deleteByKey("+keyStr+");";
+		}
+		sourceLst.add(deleteCall);
 		printFileStatus(fileProps);
 		n.nodeOptional2.accept(this);
 		String declConditions=fileProps.getDataName();
@@ -4722,7 +4739,18 @@ public class Cobol2Java extends DepthFirstVisitor {
 			}
 			classLst.add("");
 		}
-		classLst.add("//TODO Need to check called fuction");
+		SymbolProperties eibcalenSym = SymbolTable.getScope().lookup("EIBCALEN", SymbolConstants.DATA);
+		if (eibcalenSym != null) {
+			classLst.add(NameUtil.getJavaName(eibcalenSym, true).replace("%0", "jp.co.alsm.cics.CicsRuntime.current().getEibcalen()") + ";");
+		}
+		SymbolProperties eibtrnidSym = SymbolTable.getScope().lookup("EIBTRNID", SymbolConstants.DATA);
+		if (eibtrnidSym != null) {
+			classLst.add(NameUtil.getJavaName(eibtrnidSym, true).replace("%0", "jp.co.alsm.cics.CicsRuntime.current().getEibtrnid()") + ";");
+		}
+		SymbolProperties eibaidSym = SymbolTable.getScope().lookup("EIBAID", SymbolConstants.DATA);
+		if (eibaidSym != null) {
+			classLst.add(NameUtil.getJavaName(eibaidSym, true).replace("%0", "jp.co.alsm.cics.CicsRuntime.current().getEibaid()") + ";");
+		}
 		// A PROCEDURE DIVISION without any paragraph name never reaches visit(Paragraph), so its
 		// statements were still in sourceLst and came out at class level, after execute().
 		if (strMainFunction == null && sourceLstFirst.isEmpty() && !sourceLst.isEmpty()) {
@@ -4758,6 +4786,12 @@ public class Cobol2Java extends DepthFirstVisitor {
 		classLst.add("} catch (Exception e) {");
 		classLst.add("tab()");
 		classLst.add("if (e instanceof CobolSupport.StopRun) return RepeatStatus.FINISHED;");
+		classLst.add("if (e instanceof jp.co.alsm.cics.CicsControlFlowException) {");
+		classLst.add("tab()");
+		classLst.add("jp.co.alsm.cics.CicsControlFlowException cfe = (jp.co.alsm.cics.CicsControlFlowException) e;");
+		classLst.add("if (cfe.getKind() != jp.co.alsm.cics.CicsControlFlowException.Kind.ABEND) return RepeatStatus.FINISHED;");
+		classLst.add("backTab()");
+		classLst.add("}");
 		// The failure reaches Spring Batch, so the job ends FAILED instead of reporting COMPLETED.
 		classLst.add("this.logger.error(String.valueOf(e));");
 		classLst.add("throw e;");
