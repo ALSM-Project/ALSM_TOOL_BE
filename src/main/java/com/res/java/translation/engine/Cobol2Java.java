@@ -3388,12 +3388,20 @@ public class Cobol2Java extends DepthFirstVisitor {
 					sourceLst.add(TranslationTable.getInstance().getAssignString(props, null, false));
 					continue;
 				case 1://True
-					if(props.getLevelNumber()==88) {
-						String onValue=props.getValues().get(0).value1.toString();
-						if(onValue!=null) {
-							expression.push( Cobol2Java.getInstance().formatLiteral(new ExpressionString(onValue)).toString());
-							sourceLst.add(TranslationTable.getInstance().getAssignString(props.getParent(), null, 
-								props.getParent().getJavaType().type==Constants.STRING||props.getJavaType().type==Constants.GROUP));
+					if(props.getLevelNumber()==88&&props.getValues()!=null&&!props.getValues().isEmpty()) {
+						SymbolProperties item=props.getParent();
+						expression.push(conditionValue(props.getValues().get(0).value1,item,item.getLength()));
+						// SET SELECT-OK(I) TO TRUE: the subscripts were written on the condition-name
+						// and belong to the item it is set through (they used to be dropped, which
+						// wrote the value over the whole table or did not compile).
+						ArrayList<String> savedIndexes=item.getIndexesWorkSpace();
+						if(props.getIndexesWorkSpace()!=null&&!props.getIndexesWorkSpace().isEmpty())
+							item.setIndexesWorkSpace(new ArrayList<String>(props.getIndexesWorkSpace()));
+						try {
+							sourceLst.add(TranslationTable.getInstance().getAssignString(item, null,
+								item.getJavaType().type==Constants.STRING||props.getJavaType().type==Constants.GROUP));
+						} finally {
+							item.setIndexesWorkSpace(savedIndexes);
 						}
 					}
 					continue;
@@ -3600,6 +3608,43 @@ public class Cobol2Java extends DepthFirstVisitor {
 		}
 	}
 
+	/** How many OCCURS tables enclose the item, itself included: one subscript for each. */
+	public static int occursDimensions(SymbolProperties item) {
+		int n=0;
+		for(SymbolProperties p=item;p!=null;p=p.getParent())
+			if(p.isOccurs()) n++;
+		return n;
+	}
+
+	private static boolean isNumericItem(SymbolProperties item) {
+		if(item==null||item.getJavaType()==null||item.getPictureString()==null) return false;
+		switch(item.getJavaType().type) {
+		case CobolSymbol.SHORT:
+		case CobolSymbol.INTEGER:
+		case CobolSymbol.LONG:
+		case CobolSymbol.FLOAT:
+		case CobolSymbol.DOUBLE:
+		case CobolSymbol.BIGDECIMAL: return true;
+		default: return false;
+		}
+	}
+
+	/**
+	 * One value of an 88 (or of SET ... TO TRUE) as a Java operand for the item it belongs to.
+	 * LOW-VALUES / HIGH-VALUES of an alphanumeric item are its x'00' / x'FF' bytes; the symbol
+	 * table keeps them as Integer.MIN_VALUE / MAX_VALUE, which compared as the number
+	 * -2147483648 and never matched.
+	 */
+	public String conditionValue(ExpressionString value, SymbolProperties item, int length) {
+		if(value.figurative!=null&&!isNumericItem(item))
+			return "HIGH".equals(value.figurative)?"CobolFunction.highValues()":"CobolFunction.lowValues()";
+		// A copy: formatLiteral rewrites the literal it is given, and this one is the symbol table's.
+		ExpressionString copy=new ExpressionString(value.toString());
+		copy.isAll=value.isAll;
+		copy.type=value.type;
+		return doOneAll(formatLiteral(copy),length);
+	}
+
 	public void doOne88(SymbolProperties o1) {
 		try{
 			if(o1==null) return;
@@ -3613,13 +3658,18 @@ public class Cobol2Java extends DepthFirstVisitor {
 			if(lvl!=88||!(o1.getParent().getRef()||o1.getParent().getMod()||o1.getRef()||o1.getMod())) return;
 
 			if(o1.getValues()==null||o1.getValues().size()<=0) return;
-			String getSubscripts="";
-			if(o1.getParent().isOccurs()||o1.getParent().isAParentInOccurs()) {
-				int size;
-				if(o1.getParent().getOccursParents()!=null&&(size=o1.getParent().getOccursParents().size())>0) {
-					for(int i=1; i<=size;++i)
-						getSubscripts+="int idx"+String.valueOf(i)+((i!=size)?",":"");
-				}
+			// A condition-name under an OCCURS item (88 SELECT-OK under WS-EDIT-SELECT OCCURS 7) is
+			// referred to with the item's subscripts, SELECT-OK(I): the getter takes one 0-based
+			// index per enclosing table, outermost first - the order the call site passes them and
+			// the Model's indexed accessors take them - and reads that element of the item.
+			SymbolProperties item=o1.getParent();
+			int dimensions=occursDimensions(item);
+			StringBuilder getSubscripts=new StringBuilder();
+			ArrayList<String> indexNames=new ArrayList<String>();
+			for(int i=1;i<=dimensions;++i) {
+				if(i>1) getSubscripts.append(',');
+				getSubscripts.append("int idx").append(i);
+				indexNames.add("idx"+i);
 			}
 
 			// The whole getter is written here, header to closing brace. It used to be split: the
@@ -3627,25 +3677,41 @@ public class Cobol2Java extends DepthFirstVisitor {
 			// whatever statement comes next - leaving a method with no body and a stray return
 			// inside execute(). Operands are rendered like every other condition (Compare.eq(...)),
 			// and the value is read through the same accessor chain (model.getX()).
-			String operand=NameUtil.getJavaName(o1.getParent(),false);
-			int length=o1.getParent().getLength();
+			String operand;
+			// Whatever subscripts or reference modification the item's last reference left behind
+			// do not belong to the condition.
+			ArrayList<String> savedIndexes=item.getIndexesWorkSpace();
+			ArrayList<String> savedSubstring=item.getSubstringWorkSpace();
+			try {
+				item.setIndexesWorkSpace(indexNames);
+				item.setSubstringWorkSpace(null);
+				operand=NameUtil.getJavaName(item,false);
+			} finally {
+				item.setIndexesWorkSpace(savedIndexes);
+				item.setSubstringWorkSpace(savedSubstring);
+			}
+			int length=item.getLength();
 			StringBuilder condition=new StringBuilder();
 			for(SymbolProperties.CoupleValue values: o1.getValues()) {
 				String one;
-				String low=doOneAll(formatLiteral(values.value1),length);
+				String low=conditionValue(values.value1,item,length);
 				if(values.value2==null) {
 					one="Compare.eq("+operand+","+low+")";
 				} else {
-					String high=doOneAll(formatLiteral(values.value2),length);
+					String high=conditionValue(values.value2,item,length);
 					one="(Compare.ge("+operand+","+low+") && Compare.le("+operand+","+high+"))";
 				}
 				if(condition.length()>0) condition.append(" || ");
 				condition.append(one);
 			}
 
+			String header="public boolean get"+o1.getJavaName2()+"(" +getSubscripts+") {";
+			// Several walks of the data division can reach the same condition-name; a second copy
+			// of the getter would not compile.
+			if(level88Getters.contains(header)) return;
 			// Collected here and written into the Tasklet body by printTaskletDeclare: the data
 			// division is walked before the class is opened, so printing now lands above "package".
-			level88Getters.add("public boolean get"+o1.getJavaName2()+"(" +getSubscripts+") {");
+			level88Getters.add(header);
 			level88Getters.add("\treturn "+condition+";");
 			level88Getters.add("}");
 			level88Getters.add("");

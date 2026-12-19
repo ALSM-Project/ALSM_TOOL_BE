@@ -49,8 +49,19 @@ final class FreeFormat {
 	}
 
 	static Result toFixed(String text) {
-		boolean anyFree = false;
+		return toFixed(text, false);
+	}
+
+	/**
+	 * @param wholeFileFree the whole file is free format from its first line: the converter was run with
+	 *             -free (cobc -free), or the file cannot be fixed format (see {@link #cannotBeFixed})
+	 */
+	static Result toFixed(String text, boolean wholeFileFree) {
+		boolean startsFree = wholeFileFree || cannotBeFixed(text);
+		boolean anyFree = startsFree;
 		for (String line : text.split("\r?\n", -1)) {
+			if (anyFree)
+				break;
 			Matcher m = FORMAT_DIRECTIVE.matcher(line);
 			if (m.matches() && m.group(1).equalsIgnoreCase("FREE")) {
 				anyFree = true;
@@ -63,7 +74,7 @@ final class FreeFormat {
 		String newline = text.contains("\r\n") ? "\r\n" : "\n";
 		String[] lines = text.split("\r?\n", -1);
 		List<String> out = new ArrayList<String>();
-		boolean free = false;
+		boolean free = startsFree;
 		int changed = 0;
 		for (String line : lines) {
 			Matcher directive = FORMAT_DIRECTIVE.matcher(line);
@@ -89,6 +100,26 @@ final class FreeFormat {
 			joined.append(out.get(i));
 		}
 		return new Result(joined.toString(), changed);
+	}
+
+	/**
+	 * A fixed-format line ends at column 80 (72 of code, 8 of sequence area). A file with a code line
+	 * past that - not a comment, which some editors let run on - was written as free format
+	 * without the directive (ACCTVIEW, compiled with cobc -free): read as fixed format, its
+	 * literals were cut at column 72 and the program failed to scan.
+	 */
+	static boolean cannotBeFixed(String text) {
+		for (String line : text.split("\r?\n", -1)) {
+			// Trailing spaces do not count: SQLCA.CPY pads its lines to column 97.
+			String expanded = rtrim(expandTabs(line));
+			if (expanded.length() <= 80)
+				continue;
+			char indicator = expanded.charAt(6);
+			if (indicator == '*' || indicator == '/' || expanded.trim().startsWith("*>"))
+				continue;
+			return true;
+		}
+		return false;
 	}
 
 	private static List<String> convertLine(String raw) {

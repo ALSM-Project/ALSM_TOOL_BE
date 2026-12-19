@@ -30,6 +30,12 @@ public class ExpressionString  {
 	public boolean isAll=false;
 	public boolean isJustRight=false;
 	public int length = -1;
+	/**
+	 * Set when the value is the figurative constant LOW-VALUES ("LOW") or HIGH-VALUES ("HIGH"):
+	 * the symbol table keeps them as Integer.MIN_VALUE / MAX_VALUE text, which is only right for
+	 * a numeric item. An alphanumeric item needs the bytes x'00' / x'FF' instead.
+	 */
+	public String figurative = null;
 	
 	public String toString() {
 		return literal.toString();
@@ -59,7 +65,7 @@ public class ExpressionString  {
 	}
 	public ExpressionString(ExpressionString lit) {
 		literal=lit.literal;
-		isAll=lit.isAll;type=lit.type;props=lit.props;
+		isAll=lit.isAll;type=lit.type;props=lit.props;figurative=lit.figurative;
 	}
 	public ExpressionString() {
 		literal=new StringBuffer();

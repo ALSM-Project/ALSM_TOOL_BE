@@ -146,7 +146,8 @@ public class ProjectConverter {
 						if (encodingNotes.add(note))
 							System.out.println("  warning: " + note);
 					// >>SOURCE FORMAT FREE: the scanner reads fixed format only, so the file is rewritten first.
-					FreeFormat.Result fixed = FreeFormat.toFixed(decoded.text);
+					FreeFormat.Result fixed = FreeFormat.toFixed(decoded.text,
+							!com.res.common.RESConfig.getInstance().isFixedFormat());
 					String text = fixed.source;
 					CicsNormalizer.Result result = CicsNormalizer.normalize(text);
 					if (fixed.changedLines > 0)
@@ -370,6 +371,37 @@ public class ProjectConverter {
 		return missing.isEmpty() ? message : message + " (copybook not found: " + String.join(", ", missing) + ")";
 	}
 
+	private static final java.util.regex.Pattern SET_ADDRESS = java.util.regex.Pattern
+			.compile("(?i)\\bSET\\s+ADDRESS\\s+OF\\b");
+
+	/**
+	 * The reason for a statement the parser rejects because the converter has no Java for it, said
+	 * in COBOL terms instead of the parser's "Encountered ..."; null for any other parse error. The
+	 * parser's line numbers count copybook lines, so the statement is looked for in the source: a
+	 * parse error at a SET in a program that uses SET ADDRESS OF outside a comment.
+	 */
+	static String unsupportedAt(Path source, String message) {
+		if (message == null || !message.contains("Encountered") || !message.contains("\"SET \""))
+			return null;
+		try {
+			boolean found = false;
+			for (String line : Files.readAllLines(source, StandardCharsets.ISO_8859_1)) {
+				boolean comment = line.length() > 6 && (line.charAt(6) == '*' || line.charAt(6) == '/');
+				if (!comment && SET_ADDRESS.matcher(line).find()) {
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+				return null;
+		} catch (IOException e) {
+			return null;
+		}
+		return "SET ADDRESS OF is not supported: it points a LINKAGE item at storage outside the program"
+				+ " (a pointer or an operating-system control block such as the TIOT), which has no Java"
+				+ " equivalent; rewrite or remove that part of the program";
+	}
+
 	private Outcome translate(ProjectIndex.ProgramInfo info, Path javaRoot, String programPackage) {
 		Outcome outcome = new Outcome();
 		outcome.programId = info.programId;
@@ -395,7 +427,10 @@ public class ProjectConverter {
 			// A wrapped Java exception is a translator bug; its trace says where.
 			if (e.getCause() != null && !(e.getCause() instanceof com.res.cobol.parser.ParseException))
 				e.getCause().printStackTrace();
-			fail(outcome, programDir, programPackage, info, withMissingCopybooks(e.getMessage()), e.getLine());
+			// A parse error can arrive without its ParseException (collected errors carry only the text).
+			String reason = unsupportedAt(info.file, e.getMessage());
+			fail(outcome, programDir, programPackage, info,
+					reason != null ? reason : withMissingCopybooks(e.getMessage()), e.getLine());
 		} catch (Throwable t) {
 			// A translator bug (null pointer, stack overflow) is one program's failure, not the project's.
 			// The trace goes to stderr: it points at the translator, not at the COBOL.

@@ -267,6 +267,18 @@ public class NameUtil {
 
 		if(props.getSubstringWorkSpace()==null||props.getSubstringWorkSpace().size()<=0)
 			return s;
+		if(props.getJavaType().type==CobolSymbol.STRING&&props.getLength()>0) {
+			// RAW-REC(12:289) of a PIC X item: those characters of its value. The reference
+			// modification used to be dropped, so the whole item was moved or compared. The value
+			// is padded to the item's length first: a text field may hold fewer characters (or be
+			// null before it is first set) and COBOL reads the missing ones as spaces.
+			String from=NameUtil.simplify(props.getSubstringWorkSpace().get(0));
+			String to=props.getSubstringWorkSpace().size()>1
+					?NameUtil.simplify(props.getSubstringWorkSpace().get(0)+"+"+props.getSubstringWorkSpace().get(1))
+					:String.valueOf(props.getLength());
+			return "String.format(\"%-"+props.getLength()+"s\", java.util.Objects.toString("+s+", \"\")).substring("
+					+from+","+to+")";
+		}
 		if(props.getJavaType().type!=CobolSymbol.STRING) {
 			if(props.getJavaType().type==Constants.GROUP) {
 				s = "new String("+s+','+NameUtil.simplify(props.getSubstringWorkSpace().get(0));
