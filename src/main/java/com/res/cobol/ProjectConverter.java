@@ -31,6 +31,13 @@ public class ProjectConverter {
 		int javaFiles;
 		String message;
 		int line = -1;
+		String programType = "BATCH";
+		String generationStatus = "FAILED";
+		List<com.res.cobol.cics.CicsCommand> cicsCommands = new ArrayList<com.res.cobol.cics.CicsCommand>();
+		List<String> unsupportedOperations = new ArrayList<String>();
+		List<String> partialOperations = new ArrayList<String>();
+		double capabilityCoverage = 1.0;
+		boolean readyToRunEligible = false;
 	}
 
 	private final Main main;
@@ -379,6 +386,7 @@ public class ProjectConverter {
 		Path programDir = javaRoot.resolve(programPackage.replace('.', File.separatorChar)).resolve(folderName(info.programId));
 		System.out.println("  " + info.programId + " (" + outcome.file + ")");
 		try {
+			com.res.cobol.cics.CicsCommandRegistry.beginProgram();
 			deleteQuietly(programDir);
 			Files.createDirectories(programDir);
 			// The translator writes into whatever output directory is set when a class file is opened.
@@ -391,6 +399,7 @@ public class ProjectConverter {
 			if (outcome.javaFiles == 0)
 				throw new CobolTranslationException("No Java files were generated", info.file.toString(), -1);
 			outcome.success = true;
+			populateCicsTelemetry(outcome, info);
 		} catch (CobolTranslationException e) {
 			// A wrapped Java exception is a translator bug; its trace says where.
 			if (e.getCause() != null && !(e.getCause() instanceof com.res.cobol.parser.ParseException))
@@ -403,6 +412,7 @@ public class ProjectConverter {
 			fail(outcome, programDir, programPackage, info,
 					withMissingCopybooks(t.getClass().getSimpleName() + ": " + t.getMessage()), -1);
 		} finally {
+			com.res.cobol.cics.CicsCommandRegistry.clearCurrentProgram();
 			RESConfig.getInstance().setOutputDir("");
 		}
 		return outcome;
@@ -480,8 +490,8 @@ public class ProjectConverter {
 			String line = raw.length() > 72 ? raw.substring(0, 72) : raw;
 			line = line.length() > 7 ? line.substring(7) : "";
 			String upper = line.trim().toUpperCase(Locale.ROOT);
-			if (upper.startsWith("WORKING-STORAGE SECTION") || upper.startsWith("LINKAGE SECTION")
-					|| upper.startsWith("LOCAL-STORAGE SECTION"))
+			if (upper.startsWith("FILE SECTION") || upper.startsWith("WORKING-STORAGE SECTION")
+					|| upper.startsWith("LINKAGE SECTION") || upper.startsWith("LOCAL-STORAGE SECTION"))
 				inData = true;
 			else if (upper.startsWith("PROCEDURE DIVISION"))
 				break;
@@ -760,6 +770,13 @@ public class ProjectConverter {
 				continue;
 			j.append(first ? "\n" : ",\n").append("    {\"programId\": ").append(json(o.programId)).append(", \"file\": ")
 					.append(json(o.file)).append(", \"role\": ").append(json(o.subprogram ? "subprogram" : "main"))
+					.append(", \"programType\": ").append(json(o.programType))
+					.append(", \"generationStatus\": ").append(json(o.generationStatus))
+					.append(", \"capabilityCoverage\": ").append(String.format(Locale.ROOT, "%.4f", o.capabilityCoverage))
+					.append(", \"readyToRunEligible\": ").append(o.readyToRunEligible)
+					.append(", \"cicsCommandCount\": ").append(o.cicsCommands.size())
+					.append(", \"unsupportedOperations\": ").append(jsonList(o.unsupportedOperations))
+					.append(", \"partialOperations\": ").append(jsonList(o.partialOperations))
 					.append(", \"javaFiles\": ").append(o.javaFiles)
 					.append(", \"outputDirectory\": ").append(json("src/main/java/" + basePackage.replace('.', '/')
 							+ "/jobs/" + folderName(o.programId))).append("}");
@@ -837,5 +854,51 @@ public class ProjectConverter {
 				m.append("- ").append(w).append("\n");
 		}
 		Files.write(reportDir.resolve("conversion_report.md"), m.toString().getBytes(StandardCharsets.UTF_8));
+	}
+
+	private static void populateCicsTelemetry(Outcome outcome, ProjectIndex.ProgramInfo info) {
+		List<com.res.cobol.cics.CicsCommand> cmds = com.res.cobol.cics.CicsCommandRegistry.getCurrentProgramCommands();
+		outcome.cicsCommands = new ArrayList<com.res.cobol.cics.CicsCommand>(cmds);
+		boolean hasBatchIo = false;
+		try {
+			String text = new String(Files.readAllBytes(info.file), StandardCharsets.UTF_8).toUpperCase(Locale.ROOT);
+			hasBatchIo = text.contains("FILE-CONTROL") || text.contains("SELECT ");
+		} catch (IOException ignored) {
+		}
+		if (cmds.isEmpty()) {
+			outcome.programType = "BATCH";
+			outcome.capabilityCoverage = 1.0;
+			outcome.generationStatus = "COMPLETE";
+			outcome.readyToRunEligible = true;
+			return;
+		}
+		outcome.programType = hasBatchIo ? "HYBRID" : "CICS_ONLINE";
+		double score = 0.0;
+		for (com.res.cobol.cics.CicsCommand cmd : cmds) {
+			if (cmd.getSupportLevel() == com.res.cobol.cics.CicsCommand.SupportLevel.SUPPORTED) {
+				score += 1.0;
+			} else if (cmd.getSupportLevel() == com.res.cobol.cics.CicsCommand.SupportLevel.PARTIAL) {
+				score += 0.5;
+				outcome.partialOperations.add(cmd.getOperation().name() + "@L" + cmd.getSourceLine());
+			} else {
+				outcome.unsupportedOperations.add(cmd.getOperation().name() + "@L" + cmd.getSourceLine());
+			}
+		}
+		outcome.capabilityCoverage = score / cmds.size();
+		if (!outcome.unsupportedOperations.isEmpty() || !outcome.partialOperations.isEmpty()) {
+			outcome.generationStatus = "PARTIAL";
+		} else {
+			outcome.generationStatus = "COMPLETE";
+		}
+		outcome.readyToRunEligible = outcome.unsupportedOperations.isEmpty();
+	}
+
+	private static String jsonList(List<String> items) {
+		StringBuilder b = new StringBuilder("[");
+		for (int i = 0; i < items.size(); i++) {
+			if (i > 0) b.append(", ");
+			b.append(json(items.get(i)));
+		}
+		return b.append("]").toString();
 	}
 }
