@@ -71,4 +71,27 @@ class UnsupportedStatementsTest {
 		assertTrue(failureOf("           RETURN SORT-FILE AT END MOVE SPACE TO OUT-REC.\n")
 				.contains("RETURN is not supported"));
 	}
+
+	@Test
+	void setAddressOfSaysWhyInsteadOfAParserMessage() throws Exception {
+		// CBSTM03A walks z/OS control blocks (PSA, TCB, TIOT) this way.
+		Path project = temp.resolve("addr");
+		Files.createDirectories(project);
+		Files.write(project.resolve("setaddr.cob"), String.join("\n",
+				"       IDENTIFICATION DIVISION.",
+				"       PROGRAM-ID. SETADDR.",
+				"       DATA DIVISION.",
+				"       WORKING-STORAGE SECTION.",
+				"       01  WS-PTR                USAGE POINTER.",
+				"       LINKAGE SECTION.",
+				"       01  TIOT-ENTRY.",
+				"           05  TIOCDDNM          PIC X(8).",
+				"       PROCEDURE DIVISION.",
+				"           SET ADDRESS OF TIOT-ENTRY TO WS-PTR.",
+				"           DISPLAY TIOCDDNM.",
+				"           STOP RUN.",
+				"").getBytes(StandardCharsets.US_ASCII));
+		String reason = ProjectConverter.unsupportedAt(project.resolve("setaddr.cob"), "Encountered \"SET \"");
+		assertTrue(reason != null && reason.contains("SET ADDRESS OF is not supported"), String.valueOf(reason));
+	}
 }

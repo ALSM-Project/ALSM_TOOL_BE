@@ -45,6 +45,14 @@
 				</exclusion>
 			</exclusions>
 		</dependency>
+
+		<!-- Level88OccursTest compiles generated Models, which use Lombok as the scaffold does. -->
+		<dependency>
+			<groupId>org.projectlombok</groupId>
+			<artifactId>lombok</artifactId>
+			<version>1.18.38</version>
+			<scope>test</scope>
+		</dependency>
 	</dependencies>
 
 	<build>

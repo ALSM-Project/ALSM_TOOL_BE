@@ -617,7 +617,11 @@ public class SymbolProperties implements Cloneable {
 	}
 	
 	public boolean isData() {
-		return (this.getType()==SymbolConstants.DATA&&this.getDataUsage()<Constants.POINTER);
+		// COMP and COMP-3 are stored as usage 20 and 30 (CobolFillTable), above POINTER: a group
+		// with USAGE COMP-3 at group level (01 COMP3-VARIABLES COMP-3.) was not taken for data,
+		// so it was left out of the Model while the Tasklet uses it.
+		short usage=this.getDataUsage();
+		return (this.getType()==SymbolConstants.DATA&&(usage<Constants.POINTER||usage==20||usage==30));
 	}
 	
 	public boolean isElementData() {
