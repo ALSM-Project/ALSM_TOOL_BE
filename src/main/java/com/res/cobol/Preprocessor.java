@@ -494,25 +494,24 @@ public class Preprocessor {
 		}
 
 		if (!copy_file.exists()) {
-			String copy_name2 = copy_name + ".CPY";
-			copy_file = new File(source_path, copy_name2);
-			if (!copy_file.exists()) {
-				copy_name2 = copy_name + ".CBL";
-				copy_file = new File(source_path, copy_name2);
-				if (!copy_file.exists()) {
-					copy_name2 = copy_name + ".COB";
-					copy_file = new File(source_path, copy_name2);
-					if (!copy_file.exists()) {
-						missingCopybooks.add(copy_name);
-						System.err.println("File not found : " + copy_file.getCanonicalPath());
-						if (fromCopy)
-							doCopyTail(null);
-						else
-							doTillExecTail(null);
-						return null;
-					}
+			String[] fallbackSuffixes = { ".cpy", ".CPY", ".cbl", ".CBL", ".cob", ".COB", ".copy", ".COPY", ".inc", ".INC" };
+			for (String suffix : fallbackSuffixes) {
+				File candidate = new File(source_path, copy_name + suffix);
+				if (candidate.exists()) {
+					copy_file = candidate;
+					break;
 				}
 			}
+		}
+
+		if (!copy_file.exists()) {
+			missingCopybooks.add(copy_name);
+			System.err.println("File not found : " + new File(source_path, copy_name + ".COB").getCanonicalPath());
+			if (fromCopy)
+				doCopyTail(null);
+			else
+				doTillExecTail(null);
+			return null;
 		}
 
 		if (alreadyOpened(copy_file.getCanonicalPath())) {
