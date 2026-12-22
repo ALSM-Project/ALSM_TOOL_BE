@@ -24,8 +24,14 @@ import java.util.regex.Pattern;
 public class WarmServer {
 
 	private static final Object RUN_LOCK = new Object();
+	private static volatile boolean active = false;
+
+	public static boolean isActive() {
+		return active;
+	}
 
 	public static void main(String[] args) throws Exception {
+		active = true;
 		int port = 18080;
 		for (int i = 0; i < args.length - 1; i++) {
 			if ("--port".equals(args[i])) {

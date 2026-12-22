@@ -2083,9 +2083,18 @@ public class SymbolUtil {
 			setgetLst.add("");
 			printWritebackTabeToString();
 			setgetLst.add("");
-			setgetLst.add("backTab()");
-			setgetLst.add("}");
+		} else {
+			int len = Math.max(1, props.getAdjustedLength());
+			setgetLst.add("private Record record = new Record(Record.spaces(" + len + "));");
+			setgetLst.add("public static final int Length = " + len + ";");
+			setgetLst.add("public byte[] getDatas() { return record.getDatas(); }");
+			setgetLst.add("public void write(String value) { record.set(value, 0, Length); }");
+			setgetLst.add("public void write(byte[] value) { write(Record.text(value)); }");
+			setgetLst.add("public String toString() { return record.toString(); }");
+			setgetLst.add("public String toString(int beginIndex, int endIndex) { String s = toString(); int start = Math.max(0, Math.min(beginIndex, s.length())); int end = Math.max(start, Math.min(endIndex, s.length())); return s.substring(start, end); }");
 		}
+		setgetLst.add("backTab()");
+		setgetLst.add("}");
 				/*
 				//Get all bien level 2
 				ResetVar();
@@ -2753,6 +2762,15 @@ public class SymbolUtil {
 			odoLength = null;
 		} else
 			setgetLst.add("return record.toString();");
+		setgetLst.add("backTab()");
+		setgetLst.add("}");
+		setgetLst.add("");
+		setgetLst.add("public String toString(int beginIndex, int endIndex) {");
+		setgetLst.add("tab()");
+		setgetLst.add("String s = toString();");
+		setgetLst.add("int start = Math.max(0, Math.min(beginIndex, s.length()));");
+		setgetLst.add("int end = Math.max(start, Math.min(endIndex, s.length()));");
+		setgetLst.add("return s.substring(start, end);");
 		setgetLst.add("backTab()");
 		setgetLst.add("}");
 	}

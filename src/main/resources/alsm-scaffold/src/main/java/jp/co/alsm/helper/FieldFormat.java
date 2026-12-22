@@ -656,9 +656,15 @@ public class FieldFormat {
 			return "";
 		}
 		str = str.replace(" ", "").trim().replace("+", "").replace("$", "").replace("*", "");
-		str = str.replace("CR", "").replace("DB", "").replace(",", "").replaceAll("[a-zA-Z]", "");
+		boolean negative = str.toUpperCase(java.util.Locale.ROOT).endsWith("CR")
+				|| str.toUpperCase(java.util.Locale.ROOT).endsWith("DB");
+		str = str.replaceAll("(?i)(CR|DB)$", "").replace(",", "").replaceAll("[a-zA-Z]", "");
 		if (!str.isEmpty() && str.charAt(str.length() - 1) == '-') {
-			str = '-' + str.substring(0, str.length() - 1);
+			negative = true;
+			str = str.substring(0, str.length() - 1);
+		}
+		if (negative && !str.isEmpty() && !str.startsWith("-")) {
+			str = '-' + str;
 		}
 		return str;
 	}
