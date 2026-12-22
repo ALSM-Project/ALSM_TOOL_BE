@@ -1101,22 +1101,38 @@ public final class CicsNormalizer {
 				last = j;
 			}
 			String text = joined.toString();
-			if (!hasTopLevelLogical(text) || mentionsVerb(text) || parenDepth(text) != 0
+			String unwrapped = text.trim();
+			while (unwrapped.startsWith("(") && unwrapped.endsWith(")") && parenDepth(unwrapped.substring(1, unwrapped.length() - 1)) == 0) {
+				unwrapped = unwrapped.substring(1, unwrapped.length() - 1).trim();
+			}
+			boolean hasSubscriptRefMod = Pattern.compile("\\([^)]+\\)\\s*\\([^):]+:[^)]*\\)").matcher(text).find();
+			if ((!hasTopLevelLogical(unwrapped) && !hasSubscriptRefMod) || mentionsVerb(text) || parenDepth(text) != 0
 					|| text.toUpperCase(Locale.ROOT).matches("^\\s*NOT\\s*\\(\\s*NOT\\s*\\(.*"))
 				continue;
 			String firstLine = when.group(1) + "NOT (NOT (" + condition;
 			String lastArea = last == i ? firstLine : codeArea(lines.get(last));
 			String closed = lastArea.replaceAll("\\s+$", "") + "))";
-			if (firstLine.length() > CODE_END - CODE_START || closed.length() > CODE_END - CODE_START)
-				continue;
-			if (last == i) {
-				lines.set(i, withArea(lines.get(i), closed));
-			} else {
-				lines.set(i, withArea(lines.get(i), firstLine));
-				lines.set(last, withArea(lines.get(last), closed));
+			if (firstLine.length() <= CODE_END - CODE_START && closed.length() <= CODE_END - CODE_START) {
+				if (last == i) {
+					lines.set(i, withArea(lines.get(i), closed));
+				} else {
+					lines.set(i, withArea(lines.get(i), firstLine));
+					lines.set(last, withArea(lines.get(last), closed));
+				}
+				changes.add(new Change("WHEN_CONDITION_WRAPPED", i + 1, "compound WHEN condition wrapped as NOT (NOT (...))"));
+				i = last;
+			} else if (last == i) {
+				List<String> wrapped = wrapWords(blankSeparated("WHEN NOT (NOT (" + condition + "))"),
+						when.group(1).length() - when.group(1).trim().length(), CODE_END - CODE_START);
+				if (wrapped.stream().allMatch((w) -> w.length() <= CODE_END - CODE_START)) {
+					lines.set(i, withArea(lines.get(i), wrapped.get(0)));
+					for (int k = 1; k < wrapped.size(); k++) {
+						lines.add(i + k, withArea("       ", wrapped.get(k)));
+					}
+					changes.add(new Change("WHEN_CONDITION_WRAPPED", i + 1, "compound WHEN condition wrapped as NOT (NOT (...))"));
+					i += wrapped.size() - 1;
+				}
 			}
-			changes.add(new Change("WHEN_CONDITION_WRAPPED", i + 1, "compound WHEN condition wrapped as NOT (NOT (...))"));
-			i = last;
 		}
 	}
 
@@ -1148,19 +1164,73 @@ public final class CicsNormalizer {
 		return line.substring(0, Math.min(CODE_START, line.length())) + out + slice(line, CODE_END, Integer.MAX_VALUE);
 	}
 
-	/** A lone '.' right after a sentence that already ended with '.' is an empty sentence. */
+	/** A lone '.' right after a sentence that already ended with '.' is an empty sentence,
+	 *  unless the previous period terminated a COPY/REPLACE directive (whose '.' is consumed
+	 *  by the preprocessor, leaving the expanded copybook in need of that trailing '.'). */
 	private static void removeEmptySentences(List<String> lines, List<Change> changes) {
 		boolean previousEndsWithPeriod = false;
+		boolean previousWasDirective = false;
+		boolean inDirective = false;
 		for (int i = 0; i < lines.size(); i++) {
 			String code = codeArea(lines.get(i)).trim();
 			if (code.isEmpty())
 				continue;
-			if (code.equals(".") && previousEndsWithPeriod) {
+			String upper = code.toUpperCase(Locale.ROOT);
+			if (upper.matches("^(COPY|REPLACE)\\b.*"))
+				inDirective = true;
+			if (code.equals(".") && previousEndsWithPeriod && !previousWasDirective) {
 				lines.set(i, commentOut(lines.get(i)));
 				changes.add(new Change("EMPTY_SENTENCE_REMOVED", i + 1, "empty sentence (extra period) removed"));
 				continue;
 			}
-			previousEndsWithPeriod = code.endsWith(".");
+			boolean ends = code.endsWith(".");
+			previousWasDirective = inDirective && ends;
+			if (ends)
+				inDirective = false;
+			previousEndsWithPeriod = ends;
+		}
+	}
+
+	/**
+	 * CobolParser's Paragraph() rule treats a standalone `EXIT.` as ending the paragraph,
+	 * rejecting any statements that follow it before the next paragraph/section header
+	 * (e.g. `EDIT-DATE-LE-EXIT. EXIT . SET WS-EDIT-DATE-IS-VALID TO TRUE .`).
+	 * In COBOL, standalone `EXIT` is a no-op, so rewriting a non-terminal `EXIT` to `CONTINUE`
+	 * preserves control flow and paragraph labels identically.
+	 */
+	private static void rewriteNonTerminalExitStatements(List<String> lines, List<Change> changes) {
+		for (int i = 0; i < lines.size(); i++) {
+			String area = codeArea(lines.get(i));
+			String trimmed = area.trim();
+			if (!trimmed.toUpperCase(Locale.ROOT).matches("^EXIT(\\s*\\.)?$"))
+				continue;
+			int afterDotIdx = i + 1;
+			if (!trimmed.endsWith(".")) {
+				while (afterDotIdx < lines.size() && codeArea(lines.get(afterDotIdx)).trim().isEmpty())
+					afterDotIdx++;
+				if (afterDotIdx >= lines.size() || !codeArea(lines.get(afterDotIdx)).trim().equals("."))
+					continue;
+				afterDotIdx++;
+			}
+			int nextStmtIdx = afterDotIdx;
+			while (nextStmtIdx < lines.size() && codeArea(lines.get(nextStmtIdx)).trim().isEmpty())
+				nextStmtIdx++;
+			if (nextStmtIdx >= lines.size())
+				continue;
+			String nextUpper = codeArea(lines.get(nextStmtIdx)).trim().toUpperCase(Locale.ROOT);
+			if (nextUpper.matches("^END\\s+PROGRAM\\b.*"))
+				continue;
+			// Paragraph or section header: single identifier (plus optional SECTION) ending with '.'
+			// whose first word is not a COBOL statement verb.
+			Matcher hdr = Pattern.compile("^([A-Z0-9-]+)(?:\\s+SECTION)?\\s*\\.$").matcher(nextUpper);
+			if (hdr.matches() && !STATEMENT_VERBS.contains(hdr.group(1)))
+				continue;
+			String replaced = area.replaceFirst("(?i)\\bEXIT\\b", "CONTINUE").replaceAll("\\s+$", "");
+			if (replaced.length() <= CODE_END - CODE_START) {
+				lines.set(i, withArea(lines.get(i), replaced));
+				changes.add(new Change("NON_TERMINAL_EXIT_REWRITTEN", i + 1,
+						"non-terminal EXIT rewritten to CONTINUE before following statement"));
+			}
 		}
 	}
 
@@ -1259,6 +1329,7 @@ public final class CicsNormalizer {
 		for (; cursor < working.size(); cursor++)
 			output.add(working.get(cursor));
 		removeEmptySentences(output, changes);
+		rewriteNonTerminalExitStatements(output, changes);
 
 		boolean usesEib = false;
 		for (String a : areas)
@@ -1350,7 +1421,7 @@ public final class CicsNormalizer {
 
 	public static final String NUMVALC_MARKER = "ALSM$NUMVALC";
 	public static final String TEST_NUMVALC_MARKER = "ALSM$TESTNUMVALC";
-	private static final Pattern NUMVALC_CALL = Pattern.compile("(?i)\\bFUNCTION\\s+(TEST-NUMVAL-C|NUMVAL-C)\\s*\\(");
+	private static final Pattern NUMVALC_CALL = Pattern.compile("(?i)\\bFUNCTION\\s+(TEST-NUMVAL-C|TEST-NUMVAL|NUMVAL-C)\\s*\\(");
 	private static final Pattern SET_ADDRESS_OF = Pattern.compile("(?i)^(\\s*)SET\\s+ADDRESS\\s+OF\\s+.*$");
 
 	private static void rewriteNumvalCFunctions(List<String> lines, List<Change> changes) {
@@ -1371,6 +1442,20 @@ public final class CicsNormalizer {
 			if (rewritten.length() <= CODE_END - CODE_START) {
 				lines.set(i, withArea(lines.get(i), rewritten));
 				changes.add(new Change("INTRINSIC_FUNCTION_REWRITTEN", i + 1, "Rewrote FUNCTION NUMVAL-C/TEST-NUMVAL-C"));
+			} else {
+				// Wrap after the marker comma onto a second fixed-format line so col-72 bounds are never exceeded
+				int splitAt = rewritten.indexOf("\", ");
+				if (splitAt > 0 && splitAt + 2 < rewritten.length()) {
+					String line1 = rewritten.substring(0, splitAt + 2);
+					String indent = rewritten.replaceFirst("^(\\s*).*$", "$1") + "   ";
+					String line2 = indent + rewritten.substring(splitAt + 2).trim();
+					if (line1.length() <= CODE_END - CODE_START && line2.length() <= CODE_END - CODE_START) {
+						lines.set(i, withArea(lines.get(i), line1));
+						lines.add(i + 1, withArea("       ", line2));
+						changes.add(new Change("INTRINSIC_FUNCTION_REWRITTEN", i + 1, "Rewrote and wrapped FUNCTION NUMVAL-C/TEST-NUMVAL-C"));
+						i++;
+					}
+				}
 			}
 		}
 	}

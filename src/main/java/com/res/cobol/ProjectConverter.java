@@ -93,12 +93,160 @@ public class ProjectConverter {
 		return sourceRoot.relativize(info.file.toAbsolutePath().normalize()).toString().replace('\\', '/');
 	}
 
+	private static final int PREPARED_CACHE_MAX_ENTRIES = 8;
+	private static final long PREPARED_CACHE_TTL_MS = 5L * 60_000L;
+
+	private static final class PreparedProject {
+		final Path workRoot;
+		final ProjectIndex index;
+		final Map<String, String> hoists;
+		final boolean needsSupport;
+		final Map<String, Integer> normalizationChanges;
+		final List<String> systemCopybooks;
+		final java.util.Set<String> encodingNotes;
+		final long expiresAt;
+
+		PreparedProject(
+				Path workRoot,
+				ProjectIndex index,
+				Map<String, String> hoists,
+				boolean needsSupport,
+				Map<String, Integer> normalizationChanges,
+				List<String> systemCopybooks,
+				java.util.Set<String> encodingNotes,
+				long expiresAt) {
+			this.workRoot = workRoot;
+			this.index = index;
+			this.hoists = hoists;
+			this.needsSupport = needsSupport;
+			this.normalizationChanges = normalizationChanges;
+			this.systemCopybooks = systemCopybooks;
+			this.encodingNotes = encodingNotes;
+			this.expiresAt = expiresAt;
+		}
+	}
+
+	private static final Map<String, PreparedProject> PREPARED_CACHE = java.util.Collections.synchronizedMap(
+			new java.util.LinkedHashMap<String, PreparedProject>(16, 0.75f, true) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<String, PreparedProject> eldest) {
+					if (size() > PREPARED_CACHE_MAX_ENTRIES) {
+						deleteQuietly(eldest.getValue().workRoot);
+						return true;
+					}
+					return false;
+				}
+			});
+
+	static {
+		Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+			@Override
+			public void run() {
+				synchronized (PREPARED_CACHE) {
+					for (PreparedProject entry : PREPARED_CACHE.values()) {
+						deleteQuietly(entry.workRoot);
+					}
+					PREPARED_CACHE.clear();
+				}
+			}
+		}, "alsm-prepared-cache-cleanup"));
+	}
+
+	private static String computeSourceFingerprint(Path root, java.nio.charset.Charset explicit, boolean fixedFormat)
+			throws IOException {
+		final java.security.MessageDigest md;
+		try {
+			md = java.security.MessageDigest.getInstance("SHA-256");
+		} catch (java.security.NoSuchAlgorithmException e) {
+			throw new IllegalStateException("SHA-256 unavailable", e);
+		}
+		md.update((explicit != null ? explicit.name() : "auto").getBytes(StandardCharsets.UTF_8));
+		md.update((byte) (fixedFormat ? 1 : 0));
+		final List<Path> files = new ArrayList<Path>();
+		Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<Path>() {
+			@Override
+			public java.nio.file.FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes a) {
+				String name = dir.getFileName() == null ? "" : dir.getFileName().toString();
+				if (!dir.equals(root) && (name.equals(".git") || name.equals("target") || name.equals("node_modules")))
+					return java.nio.file.FileVisitResult.SKIP_SUBTREE;
+				return java.nio.file.FileVisitResult.CONTINUE;
+			}
+
+			@Override
+			public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes a) {
+				String name = file.getFileName().toString();
+				int dot = name.lastIndexOf('.');
+				String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
+				if (ProjectIndex.PROGRAM_EXTENSIONS.contains(ext) || ProjectIndex.COPYBOOK_EXTENSIONS.contains(ext)
+						|| (dot < 0 && a.size() < 1024 * 1024)) {
+					files.add(file);
+				}
+				return java.nio.file.FileVisitResult.CONTINUE;
+			}
+		});
+		java.util.Collections.sort(files);
+		for (Path file : files) {
+			String rel = root.relativize(file).toString().replace('\\', '/');
+			md.update(rel.getBytes(StandardCharsets.UTF_8));
+			md.update((byte) 0);
+			md.update(Files.readAllBytes(file));
+			md.update((byte) 0);
+		}
+		byte[] digest = md.digest();
+		StringBuilder hex = new StringBuilder(digest.length * 2);
+		for (byte b : digest) {
+			hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+			hex.append(Character.forDigit(b & 0xF, 16));
+		}
+		return hex.toString();
+	}
+
+	private static PreparedProject getCachedPrepared(String key) {
+		long now = System.currentTimeMillis();
+		synchronized (PREPARED_CACHE) {
+			java.util.Iterator<Map.Entry<String, PreparedProject>> it = PREPARED_CACHE.entrySet().iterator();
+			while (it.hasNext()) {
+				Map.Entry<String, PreparedProject> e = it.next();
+				if (e.getValue().expiresAt <= now) {
+					deleteQuietly(e.getValue().workRoot);
+					it.remove();
+				}
+			}
+			return PREPARED_CACHE.get(key);
+		}
+	}
+
 	/** Returns 0 when the run completed (even if some programs failed), 1 when it could not start. */
 	int run() throws IOException {
 		if (!Files.isDirectory(projectRoot))
 			throw new CobolTranslationException("Project folder not found: " + projectRoot);
 		if (outputDir == null)
 			throw new CobolTranslationException("-odir <output folder> is required with -project");
+
+		if (WarmServer.isActive()) {
+			String cacheKey = computeSourceFingerprint(
+					projectRoot,
+					Main.getExplicitCharset(),
+					RESConfig.getInstance().isFixedFormat());
+			PreparedProject cached = getCachedPrepared(cacheKey);
+			if (cached != null && Files.isDirectory(cached.workRoot)) {
+				return runWithPrepared(cached);
+			}
+			Path sourceRoot = Files.createTempDirectory("alsm-project-");
+			boolean cachedOk = false;
+			try {
+				PreparedProject prepared = prepareProject(sourceRoot);
+				PREPARED_CACHE.put(cacheKey, prepared);
+				cachedOk = true;
+				return runWithPrepared(prepared);
+			} finally {
+				if (!cachedOk) {
+					long cleanupStart = System.nanoTime();
+					deleteQuietly(sourceRoot);
+					timing("javaCleanup", cleanupStart);
+				}
+			}
+		}
 
 		// The sources are converted from a normalized copy (CICS blocks rewritten, see
 		// CicsNormalizer); the project folder itself is never modified.
@@ -186,7 +334,7 @@ public class ProjectConverter {
 	private final java.util.Set<String> encodingNotes = new java.util.LinkedHashSet<String>();
 	private Path sourceRoot;
 
-	private int run(Path workRoot) throws IOException {
+	private PreparedProject prepareProject(Path workRoot) throws IOException {
 		this.sourceRoot = workRoot;
 		long phaseStart = System.nanoTime();
 		int rewritten = normalizeInto(workRoot);
@@ -208,8 +356,39 @@ public class ProjectConverter {
 			index.addSystemCopybook(stub.getKey() + ".cpy", file);
 			systemCopybooks.add(stub.getKey());
 		}
-		Main.setProjectIndex(index);
 		timing("javaIndex", phaseStart);
+		return new PreparedProject(
+				workRoot,
+				index,
+				new java.util.TreeMap<String, String>(hoists),
+				needsSupport,
+				new java.util.TreeMap<String, Integer>(normalizationChanges),
+				new ArrayList<String>(systemCopybooks),
+				new java.util.LinkedHashSet<String>(encodingNotes),
+				System.currentTimeMillis() + PREPARED_CACHE_TTL_MS);
+	}
+
+	private int runWithPrepared(PreparedProject prepared) throws IOException {
+		this.sourceRoot = prepared.workRoot;
+		this.hoists.clear();
+		this.hoists.putAll(prepared.hoists);
+		this.needsSupport = prepared.needsSupport;
+		this.normalizationChanges.clear();
+		this.normalizationChanges.putAll(prepared.normalizationChanges);
+		this.systemCopybooks.clear();
+		this.systemCopybooks.addAll(prepared.systemCopybooks);
+		this.encodingNotes.clear();
+		this.encodingNotes.addAll(prepared.encodingNotes);
+		return runPass2(prepared.index);
+	}
+
+	private int run(Path workRoot) throws IOException {
+		PreparedProject prepared = prepareProject(workRoot);
+		return runPass2(prepared.index);
+	}
+
+	private int runPass2(ProjectIndex index) throws IOException {
+		Main.setProjectIndex(index);
 		System.out.println("  " + index.getProgramFiles().size() + " program file(s), " + index.getCopybookFiles().size()
 				+ " copybook(s), " + index.getPrograms().size() + " PROGRAM-ID(s)");
 		for (String warning : index.getWarnings())
@@ -225,7 +404,7 @@ public class ProjectConverter {
 		Files.createDirectories(javaRoot);
 
 		System.out.println("Pass 2: translating");
-		phaseStart = System.nanoTime();
+		long phaseStart = System.nanoTime();
 		List<ProjectIndex.ProgramInfo> selected = new ArrayList<ProjectIndex.ProgramInfo>();
 		Map<String, Integer> folderCounts = new java.util.HashMap<String, Integer>();
 		for (ProjectIndex.ProgramInfo info : index.getPrograms().values()) {

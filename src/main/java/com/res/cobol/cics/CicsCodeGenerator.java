@@ -433,6 +433,10 @@ public final class CicsCodeGenerator {
 			if (sym != null) {
 				String idx = intExpr(sub.group(2));
 				String accessor = NameUtil.getJavaName(sym, false);
+				int lastParens = accessor.lastIndexOf("()");
+				if (lastParens >= 0) {
+					return accessor.substring(0, lastParens) + "(" + idx + " - 1)" + accessor.substring(lastParens + 2);
+				}
 				return accessor.replace("()", "(" + idx + " - 1)");
 			}
 		}

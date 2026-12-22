@@ -59,6 +59,7 @@ class CorpusConversionTest {
 		List<String> now = Baseline.names(JsonPath.parse(report).read("$.succeeded[*].programId", List.class));
 		List<String> lost = baseline.convertedPrograms();
 		lost.removeAll(now);
+		assertTrue(lost.isEmpty(), "Regressed programs (no longer converted): " + lost);
 		assertTrue(converted >= baseline.converted(), "converted " + converted + " of " + baseline.programs()
 				+ ", the baseline is " + baseline.converted() + "; no longer converted: " + lost);
 	}

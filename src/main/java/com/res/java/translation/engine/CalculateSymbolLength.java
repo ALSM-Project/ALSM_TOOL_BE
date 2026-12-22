@@ -88,8 +88,8 @@ public class CalculateSymbolLength implements Visitor {
 			if(false&&props.is01Group()&&props.getDataName().equalsIgnoreCase("SQLCA")) {
 					props.setLength(100);//Hack
 			}
-			offset.pop();
-			unAdjustedOffset.pop();
+			if(!offset.isEmpty()) offset.pop();
+			if(!unAdjustedOffset.isEmpty()) unAdjustedOffset.pop();
 		}
 		if(props.getRedefines()!=null) {
 			if(props.getJavaName2().equalsIgnoreCase("Grp_1seqRecord_3b"))
@@ -223,7 +223,13 @@ public class CalculateSymbolLength implements Visitor {
 			return;
 		}
 		
-        if(props.getType()==SymbolConstants.PROGRAM||
+        if(props.getType()==SymbolConstants.PROGRAM) {
+            offset.clear();
+            unAdjustedOffset.clear();
+            noLiveFillers.clear();
+            subscriptParents.clear();
+        }
+        if(props.getType()==SymbolConstants.PROGRAM||props.is01Group()||
                         (props.getLevelNumber()==1&&props.isGroupData())) {
 	        offset.push(0);
 	        unAdjustedOffset.push(0);
@@ -260,8 +266,8 @@ public class CalculateSymbolLength implements Visitor {
         }
         
 		
-		leng=unAdjustedOffset.peek()-prevOffset;
-	    int adjustedLength=offset.peek()-prevAdjustedOffset;
+		leng=(unAdjustedOffset.isEmpty()?0:unAdjustedOffset.peek())-prevOffset;
+	    int adjustedLength=(offset.isEmpty()?0:offset.peek())-prevAdjustedOffset;
 	    
 	    props.setLength(leng);
 		props.setAdjustedLength(adjustedLength);
@@ -272,13 +278,15 @@ public class CalculateSymbolLength implements Visitor {
 			leng=0;
 		
 		if(props.getRedefines()!=null) {
-			offset.pop();
-			unAdjustedOffset.pop();
+			if(!offset.isEmpty()) offset.pop();
+			if(!unAdjustedOffset.isEmpty()) unAdjustedOffset.pop();
 		}
     	else {
-    		unAdjustedOffset.push(unAdjustedOffset.pop()+leng);
+    		int topUnAdj = unAdjustedOffset.isEmpty() ? 0 : unAdjustedOffset.pop();
+    		unAdjustedOffset.push(topUnAdj+leng);
     		if(!props.isUsedNativeJavaTypes()&&adjustedLength>0){
-    			offset.push(offset.pop()+leng);
+    			int topOff = offset.isEmpty() ? 0 : offset.pop();
+    			offset.push(topOff+leng);
     		}
 		}
 	}
@@ -352,16 +360,21 @@ public class CalculateSymbolLength implements Visitor {
 		props.setLength(leng);
 		boolean b = SymbolUtil.setCheckUseNativeJavaTypes(props,alwaysCobolBytes);
 		if(props.getRedefines()==null) {
-			props.setOffset(offset.peek());
-			props.setUnAdjustedOffset(unAdjustedOffset.peek());
+			int curOffset = offset.isEmpty() ? 0 : offset.peek();
+			int curUnAdjOffset = unAdjustedOffset.isEmpty() ? 0 : unAdjustedOffset.peek();
+			props.setOffset(curOffset);
+			props.setUnAdjustedOffset(curUnAdjOffset);
             if(props.isOccurs()&&props.getMaxOccursInt()>1)
                 leng*=(props.getMaxOccursInt());
     		if(b){
-    			unAdjustedOffset.push(unAdjustedOffset.pop()+leng);
+    			if(!unAdjustedOffset.isEmpty()) unAdjustedOffset.pop();
+    			unAdjustedOffset.push(curUnAdjOffset+leng);
     			leng=0;
     		} else {
-    			offset.push(offset.pop()+leng);
-    			unAdjustedOffset.push(unAdjustedOffset.pop()+leng);
+    			if(!offset.isEmpty()) offset.pop();
+    			offset.push(curOffset+leng);
+    			if(!unAdjustedOffset.isEmpty()) unAdjustedOffset.pop();
+    			unAdjustedOffset.push(curUnAdjOffset+leng);
     		}
         }
 		else { 

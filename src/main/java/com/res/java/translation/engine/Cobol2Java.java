@@ -667,8 +667,25 @@ public class Cobol2Java extends DepthFirstVisitor {
 													// HIGH-VALUES / LOW-VALUES travel through the same table.
 													if(function.equals("Constant.MAX_VALUE")) function="highValues";
 													else if(function.equals("Constant.MIN_VALUE")) function="lowValues";
-													litC.literal =litC.literal.replace(0, litC.literal.length(),
-															"CobolFunction."+function+arguments);
+													String refMod = "";
+													int refModAt = arguments.indexOf("__refmod__");
+													if (refModAt >= 0) {
+														refMod = arguments.substring(refModAt);
+														arguments = arguments.substring(0, refModAt);
+													}
+													String callExpr = "CobolFunction." + function + arguments;
+													if (!refMod.isEmpty()) {
+														String inner = refMod.substring("__refmod__".length(), refMod.length() - "__endrefmod__".length());
+														int sep = inner.indexOf("::");
+														if (sep >= 0) {
+															String startPos = inner.substring(0, sep);
+															String len = inner.substring(sep + 2);
+															callExpr = callExpr + ".substring(" + startPos + ",(" + startPos + ")+(" + len + "))";
+														} else {
+															callExpr = callExpr + ".substring(" + inner + ")";
+														}
+													}
+													litC.literal =litC.literal.replace(0, litC.literal.length(), callExpr);
 													//Update 20210625 E
 													expressionType=Math.max(litC.type,expressionType);
 													litC.type=expressionType;
@@ -2089,6 +2106,26 @@ public class Cobol2Java extends DepthFirstVisitor {
 				expressionType = functionArgType[0];
 		} else 
 			exprString+="()";
+		if (n.refModStart != null) {
+			SymbolProperties savedProps = props;
+			int savedExprType = expressionType;
+			SymbolProperties tmpProps = new SymbolProperties();
+			props = tmpProps;
+			n.refModStart.accept(this);
+			if (n.refModLength != null) {
+				n.refModLength.accept(this);
+			}
+			ArrayList<String> sub = tmpProps.getSubstringWorkSpace();
+			if (sub != null && !sub.isEmpty()) {
+				exprString += "__refmod__" + sub.get(0);
+				if (sub.size() > 1) {
+					exprString += "::" + sub.get(1);
+				}
+				exprString += "__endrefmod__";
+			}
+			props = savedProps;
+			expressionType = savedExprType;
+		}
 		expression.push(exprString);
 		literal=ExpressionString.getExpression();
 	}

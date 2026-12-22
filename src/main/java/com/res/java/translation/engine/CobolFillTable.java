@@ -2597,6 +2597,12 @@ public class CobolFillTable extends DepthFirstVisitor {
 	@Override
 	public void visit(IntrinsicFunction n) {
 		super.visit(n);
+		if (n.refModStart != null) {
+			n.refModStart.accept(this);
+		}
+		if (n.refModLength != null) {
+			n.refModLength.accept(this);
+		}
 	}
 
 	public void visit(SearchStatement n) {

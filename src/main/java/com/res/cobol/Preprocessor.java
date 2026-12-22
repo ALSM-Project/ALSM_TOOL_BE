@@ -12,8 +12,10 @@ import java.io.PrintWriter;
 import java.io.StringReader;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Stack;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -23,7 +25,13 @@ import com.res.java.lib.RunTimeUtil;
 
 public class Preprocessor {
 	private static final int COPYBOOK_CACHE_MAX_ENTRIES = 1000;
-	private static final ConcurrentHashMap<String, String> COPYBOOK_CACHE = new ConcurrentHashMap<String, String>();
+	private static final Map<String, String> COPYBOOK_CACHE = Collections.synchronizedMap(
+			new LinkedHashMap<String, String>(256, 0.75f, true) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+					return size() > COPYBOOK_CACHE_MAX_ENTRIES;
+				}
+			});
 
 	private static BufferedReader openCachedCopybookReader(File file, Charset explicitCharset) throws IOException {
 		String key = file.getCanonicalPath() + "|" + file.lastModified() + "|" + file.length()
@@ -44,10 +52,7 @@ public class Preprocessor {
 			reader.close();
 		}
 		String content = sb.toString();
-		if (COPYBOOK_CACHE.size() >= COPYBOOK_CACHE_MAX_ENTRIES) {
-			COPYBOOK_CACHE.clear();
-		}
-		COPYBOOK_CACHE.putIfAbsent(key, content);
+		COPYBOOK_CACHE.put(key, content);
 		return new BufferedReader(new StringReader(content));
 	}
 
@@ -576,7 +581,7 @@ public class Preprocessor {
 			}
 		}
 		if (copyClass != null) {
-			if (tok.equalsIgnoreCase("REPLACING")) {
+			if (tok != null && tok.equalsIgnoreCase("REPLACING")) {
 				processReplace(copyClass);
 			}
 		}
@@ -719,8 +724,12 @@ public class Preprocessor {
 			keyValue.key = pattern;
 			keyValue.value = value;
 			keyValue.noOfKeyTokens = sArr_Length;
-			// A tag such as :TAG: (IBM) is replaced inside a word too (:TAG:-REC becomes WS-REC).
-			boolean tag = key.trim().length() > 2 && key.trim().startsWith(":") && key.trim().endsWith(":");
+			// A tag such as :TAG: or (TAG) (IBM/CardDemo partial-word macro) is replaced inside a word too
+			// (:TAG:-REC becomes WS-REC, FLG-(TESTVAR1)-NOT-OK becomes FLG-ACCT-STATUS-NOT-OK).
+			String trimmedKey = key.trim();
+			boolean tag = trimmedKey.length() > 2 && !trimmedKey.contains(" ") && !trimmedKey.contains("\t")
+					&& ((trimmedKey.startsWith(":") && trimmedKey.endsWith(":"))
+							|| (trimmedKey.startsWith("(") && trimmedKey.endsWith(")")));
 			keyValue.wholeStart = !trailing && !tag;
 			keyValue.wholeEnd = !leading && !tag;
 			replace.add(keyValue);
@@ -874,12 +883,20 @@ public class Preprocessor {
 			replacedTail.setLength(0);
 			for (CoupleValue c : rootReplace) {
 				tryReplace(c);
+				if (replacedTail.length() > 0) {
+					replacedTail.insert(0, line);
+					line = replacedTail.toString();
+					replacedTail.setLength(0);
+				}
 			}
 			for (CoupleValue c : copyStack.peek().replace) {
 				tryReplace(c);
+				if (replacedTail.length() > 0) {
+					replacedTail.insert(0, line);
+					line = replacedTail.toString();
+					replacedTail.setLength(0);
+				}
 			}
-			replacedTail.insert(0, line);
-			line = replacedTail.toString();
 		}
 
 		String str = line.replaceAll("\\s+", "");

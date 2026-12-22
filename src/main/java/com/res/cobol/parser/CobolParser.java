@@ -1774,7 +1774,7 @@ public class CobolParser implements CobolParserConstants {
           throw new ParseException();
         }
         n0.addNode(n3);
-        if (jj_2_171(2)) {
+        if (jj_2_171(2) && !jj_2_105(2147483647)) {
            n108 = new NodeOptional();
            n105 = new NodeSequence(3);
           n107 = jj_consume_token(LPARENCHAR);
@@ -1863,6 +1863,23 @@ public class CobolParser implements CobolParserConstants {
           ;
         }
         n0.addNode(n104);
+        LeftmostCharacterPosition refModStart = null;
+        Length refModLength = null;
+        if (jj_2_105(2147483647)) {
+          jj_consume_token(LPARENCHAR);
+          refModStart = LeftmostCharacterPosition();
+          jj_consume_token(COLONCHAR);
+          if (jj_2_104(2)) {
+            refModLength = Length();
+          }
+          jj_consume_token(RPARENCHAR);
+        }
+        IntrinsicFunction fn = new IntrinsicFunction(n0);
+        fn.refModStart = refModStart;
+        fn.refModLength = refModLength;
+        if (refModStart != null) refModStart.setParent(fn);
+        if (refModLength != null) refModLength.setParent(fn);
+        {if (true) return fn;}
       } catch (ParseException e) {
         error_skipto(DOT); {if (true) return new IntrinsicFunction();}
       }
