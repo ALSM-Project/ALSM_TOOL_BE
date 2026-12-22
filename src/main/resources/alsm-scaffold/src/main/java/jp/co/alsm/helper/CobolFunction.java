@@ -83,6 +83,36 @@ public final class CobolFunction {
 		}
 	}
 
+	/** FUNCTION NUMVAL-C(str): parses numeric string with optional currency/commas/trailing sign. */
+	public static BigDecimal numvalC(String value) {
+		if (value == null)
+			return BigDecimal.ZERO;
+		try {
+			return FieldFormat.parseNumber(value);
+		} catch (Exception e) {
+			return BigDecimal.ZERO;
+		}
+	}
+
+	/** FUNCTION TEST-NUMVAL-C(str): returns 0 if valid numeric-currency string, else 1-based position of error. */
+	public static int testNumvalC(String value) {
+		if (value == null)
+			return 1;
+		String cleaned = value.trim().replace(",", "").replace("$", "");
+		if (cleaned.isEmpty())
+			return 1;
+		if (cleaned.endsWith("-") || cleaned.endsWith("+"))
+			cleaned = cleaned.charAt(cleaned.length() - 1) + cleaned.substring(0, cleaned.length() - 1);
+		else if (cleaned.endsWith("CR") || cleaned.endsWith("DB"))
+			cleaned = "-" + cleaned.substring(0, cleaned.length() - 2).trim();
+		try {
+			new BigDecimal(cleaned);
+			return 0;
+		} catch (NumberFormatException e) {
+			return 1;
+		}
+	}
+
 	public static int integer(double value) {
 		return (int) Math.floor(value);
 	}

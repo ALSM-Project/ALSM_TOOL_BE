@@ -31,6 +31,13 @@ public class ProjectConverter {
 		int javaFiles;
 		String message;
 		int line = -1;
+		String programType = "BATCH";
+		String generationStatus = "FAILED";
+		List<com.res.cobol.cics.CicsCommand> cicsCommands = new ArrayList<com.res.cobol.cics.CicsCommand>();
+		List<String> unsupportedOperations = new ArrayList<String>();
+		List<String> partialOperations = new ArrayList<String>();
+		double capabilityCoverage = 1.0;
+		boolean readyToRunEligible = false;
 	}
 
 	private final Main main;
@@ -86,12 +93,160 @@ public class ProjectConverter {
 		return sourceRoot.relativize(info.file.toAbsolutePath().normalize()).toString().replace('\\', '/');
 	}
 
+	private static final int PREPARED_CACHE_MAX_ENTRIES = 8;
+	private static final long PREPARED_CACHE_TTL_MS = 5L * 60_000L;
+
+	private static final class PreparedProject {
+		final Path workRoot;
+		final ProjectIndex index;
+		final Map<String, String> hoists;
+		final boolean needsSupport;
+		final Map<String, Integer> normalizationChanges;
+		final List<String> systemCopybooks;
+		final java.util.Set<String> encodingNotes;
+		final long expiresAt;
+
+		PreparedProject(
+				Path workRoot,
+				ProjectIndex index,
+				Map<String, String> hoists,
+				boolean needsSupport,
+				Map<String, Integer> normalizationChanges,
+				List<String> systemCopybooks,
+				java.util.Set<String> encodingNotes,
+				long expiresAt) {
+			this.workRoot = workRoot;
+			this.index = index;
+			this.hoists = hoists;
+			this.needsSupport = needsSupport;
+			this.normalizationChanges = normalizationChanges;
+			this.systemCopybooks = systemCopybooks;
+			this.encodingNotes = encodingNotes;
+			this.expiresAt = expiresAt;
+		}
+	}
+
+	private static final Map<String, PreparedProject> PREPARED_CACHE = java.util.Collections.synchronizedMap(
+			new java.util.LinkedHashMap<String, PreparedProject>(16, 0.75f, true) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<String, PreparedProject> eldest) {
+					if (size() > PREPARED_CACHE_MAX_ENTRIES) {
+						deleteQuietly(eldest.getValue().workRoot);
+						return true;
+					}
+					return false;
+				}
+			});
+
+	static {
+		Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+			@Override
+			public void run() {
+				synchronized (PREPARED_CACHE) {
+					for (PreparedProject entry : PREPARED_CACHE.values()) {
+						deleteQuietly(entry.workRoot);
+					}
+					PREPARED_CACHE.clear();
+				}
+			}
+		}, "alsm-prepared-cache-cleanup"));
+	}
+
+	private static String computeSourceFingerprint(Path root, java.nio.charset.Charset explicit, boolean fixedFormat)
+			throws IOException {
+		final java.security.MessageDigest md;
+		try {
+			md = java.security.MessageDigest.getInstance("SHA-256");
+		} catch (java.security.NoSuchAlgorithmException e) {
+			throw new IllegalStateException("SHA-256 unavailable", e);
+		}
+		md.update((explicit != null ? explicit.name() : "auto").getBytes(StandardCharsets.UTF_8));
+		md.update((byte) (fixedFormat ? 1 : 0));
+		final List<Path> files = new ArrayList<Path>();
+		Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<Path>() {
+			@Override
+			public java.nio.file.FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes a) {
+				String name = dir.getFileName() == null ? "" : dir.getFileName().toString();
+				if (!dir.equals(root) && (name.equals(".git") || name.equals("target") || name.equals("node_modules")))
+					return java.nio.file.FileVisitResult.SKIP_SUBTREE;
+				return java.nio.file.FileVisitResult.CONTINUE;
+			}
+
+			@Override
+			public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes a) {
+				String name = file.getFileName().toString();
+				int dot = name.lastIndexOf('.');
+				String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
+				if (ProjectIndex.PROGRAM_EXTENSIONS.contains(ext) || ProjectIndex.COPYBOOK_EXTENSIONS.contains(ext)
+						|| (dot < 0 && a.size() < 1024 * 1024)) {
+					files.add(file);
+				}
+				return java.nio.file.FileVisitResult.CONTINUE;
+			}
+		});
+		java.util.Collections.sort(files);
+		for (Path file : files) {
+			String rel = root.relativize(file).toString().replace('\\', '/');
+			md.update(rel.getBytes(StandardCharsets.UTF_8));
+			md.update((byte) 0);
+			md.update(Files.readAllBytes(file));
+			md.update((byte) 0);
+		}
+		byte[] digest = md.digest();
+		StringBuilder hex = new StringBuilder(digest.length * 2);
+		for (byte b : digest) {
+			hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+			hex.append(Character.forDigit(b & 0xF, 16));
+		}
+		return hex.toString();
+	}
+
+	private static PreparedProject getCachedPrepared(String key) {
+		long now = System.currentTimeMillis();
+		synchronized (PREPARED_CACHE) {
+			java.util.Iterator<Map.Entry<String, PreparedProject>> it = PREPARED_CACHE.entrySet().iterator();
+			while (it.hasNext()) {
+				Map.Entry<String, PreparedProject> e = it.next();
+				if (e.getValue().expiresAt <= now) {
+					deleteQuietly(e.getValue().workRoot);
+					it.remove();
+				}
+			}
+			return PREPARED_CACHE.get(key);
+		}
+	}
+
 	/** Returns 0 when the run completed (even if some programs failed), 1 when it could not start. */
 	int run() throws IOException {
 		if (!Files.isDirectory(projectRoot))
 			throw new CobolTranslationException("Project folder not found: " + projectRoot);
 		if (outputDir == null)
 			throw new CobolTranslationException("-odir <output folder> is required with -project");
+
+		if (WarmServer.isActive()) {
+			String cacheKey = computeSourceFingerprint(
+					projectRoot,
+					Main.getExplicitCharset(),
+					RESConfig.getInstance().isFixedFormat());
+			PreparedProject cached = getCachedPrepared(cacheKey);
+			if (cached != null && Files.isDirectory(cached.workRoot)) {
+				return runWithPrepared(cached);
+			}
+			Path sourceRoot = Files.createTempDirectory("alsm-project-");
+			boolean cachedOk = false;
+			try {
+				PreparedProject prepared = prepareProject(sourceRoot);
+				PREPARED_CACHE.put(cacheKey, prepared);
+				cachedOk = true;
+				return runWithPrepared(prepared);
+			} finally {
+				if (!cachedOk) {
+					long cleanupStart = System.nanoTime();
+					deleteQuietly(sourceRoot);
+					timing("javaCleanup", cleanupStart);
+				}
+			}
+		}
 
 		// The sources are converted from a normalized copy (CICS blocks rewritten, see
 		// CicsNormalizer); the project folder itself is never modified.
@@ -179,7 +334,7 @@ public class ProjectConverter {
 	private final java.util.Set<String> encodingNotes = new java.util.LinkedHashSet<String>();
 	private Path sourceRoot;
 
-	private int run(Path workRoot) throws IOException {
+	private PreparedProject prepareProject(Path workRoot) throws IOException {
 		this.sourceRoot = workRoot;
 		long phaseStart = System.nanoTime();
 		int rewritten = normalizeInto(workRoot);
@@ -201,8 +356,39 @@ public class ProjectConverter {
 			index.addSystemCopybook(stub.getKey() + ".cpy", file);
 			systemCopybooks.add(stub.getKey());
 		}
-		Main.setProjectIndex(index);
 		timing("javaIndex", phaseStart);
+		return new PreparedProject(
+				workRoot,
+				index,
+				new java.util.TreeMap<String, String>(hoists),
+				needsSupport,
+				new java.util.TreeMap<String, Integer>(normalizationChanges),
+				new ArrayList<String>(systemCopybooks),
+				new java.util.LinkedHashSet<String>(encodingNotes),
+				System.currentTimeMillis() + PREPARED_CACHE_TTL_MS);
+	}
+
+	private int runWithPrepared(PreparedProject prepared) throws IOException {
+		this.sourceRoot = prepared.workRoot;
+		this.hoists.clear();
+		this.hoists.putAll(prepared.hoists);
+		this.needsSupport = prepared.needsSupport;
+		this.normalizationChanges.clear();
+		this.normalizationChanges.putAll(prepared.normalizationChanges);
+		this.systemCopybooks.clear();
+		this.systemCopybooks.addAll(prepared.systemCopybooks);
+		this.encodingNotes.clear();
+		this.encodingNotes.addAll(prepared.encodingNotes);
+		return runPass2(prepared.index);
+	}
+
+	private int run(Path workRoot) throws IOException {
+		PreparedProject prepared = prepareProject(workRoot);
+		return runPass2(prepared.index);
+	}
+
+	private int runPass2(ProjectIndex index) throws IOException {
+		Main.setProjectIndex(index);
 		System.out.println("  " + index.getProgramFiles().size() + " program file(s), " + index.getCopybookFiles().size()
 				+ " copybook(s), " + index.getPrograms().size() + " PROGRAM-ID(s)");
 		for (String warning : index.getWarnings())
@@ -218,7 +404,7 @@ public class ProjectConverter {
 		Files.createDirectories(javaRoot);
 
 		System.out.println("Pass 2: translating");
-		phaseStart = System.nanoTime();
+		long phaseStart = System.nanoTime();
 		List<ProjectIndex.ProgramInfo> selected = new ArrayList<ProjectIndex.ProgramInfo>();
 		Map<String, Integer> folderCounts = new java.util.HashMap<String, Integer>();
 		for (ProjectIndex.ProgramInfo info : index.getPrograms().values()) {
@@ -411,6 +597,7 @@ public class ProjectConverter {
 		Path programDir = javaRoot.resolve(programPackage.replace('.', File.separatorChar)).resolve(folderName(info.programId));
 		System.out.println("  " + info.programId + " (" + outcome.file + ")");
 		try {
+			com.res.cobol.cics.CicsCommandRegistry.beginProgram();
 			deleteQuietly(programDir);
 			Files.createDirectories(programDir);
 			// The translator writes into whatever output directory is set when a class file is opened.
@@ -423,6 +610,7 @@ public class ProjectConverter {
 			if (outcome.javaFiles == 0)
 				throw new CobolTranslationException("No Java files were generated", info.file.toString(), -1);
 			outcome.success = true;
+			populateCicsTelemetry(outcome, info);
 		} catch (CobolTranslationException e) {
 			// A wrapped Java exception is a translator bug; its trace says where.
 			if (e.getCause() != null && !(e.getCause() instanceof com.res.cobol.parser.ParseException))
@@ -438,6 +626,7 @@ public class ProjectConverter {
 			fail(outcome, programDir, programPackage, info,
 					withMissingCopybooks(t.getClass().getSimpleName() + ": " + t.getMessage()), -1);
 		} finally {
+			com.res.cobol.cics.CicsCommandRegistry.clearCurrentProgram();
 			RESConfig.getInstance().setOutputDir("");
 		}
 		return outcome;
@@ -515,8 +704,8 @@ public class ProjectConverter {
 			String line = raw.length() > 72 ? raw.substring(0, 72) : raw;
 			line = line.length() > 7 ? line.substring(7) : "";
 			String upper = line.trim().toUpperCase(Locale.ROOT);
-			if (upper.startsWith("WORKING-STORAGE SECTION") || upper.startsWith("LINKAGE SECTION")
-					|| upper.startsWith("LOCAL-STORAGE SECTION"))
+			if (upper.startsWith("FILE SECTION") || upper.startsWith("WORKING-STORAGE SECTION")
+					|| upper.startsWith("LINKAGE SECTION") || upper.startsWith("LOCAL-STORAGE SECTION"))
 				inData = true;
 			else if (upper.startsWith("PROCEDURE DIVISION"))
 				break;
@@ -795,6 +984,13 @@ public class ProjectConverter {
 				continue;
 			j.append(first ? "\n" : ",\n").append("    {\"programId\": ").append(json(o.programId)).append(", \"file\": ")
 					.append(json(o.file)).append(", \"role\": ").append(json(o.subprogram ? "subprogram" : "main"))
+					.append(", \"programType\": ").append(json(o.programType))
+					.append(", \"generationStatus\": ").append(json(o.generationStatus))
+					.append(", \"capabilityCoverage\": ").append(String.format(Locale.ROOT, "%.4f", o.capabilityCoverage))
+					.append(", \"readyToRunEligible\": ").append(o.readyToRunEligible)
+					.append(", \"cicsCommandCount\": ").append(o.cicsCommands.size())
+					.append(", \"unsupportedOperations\": ").append(jsonList(o.unsupportedOperations))
+					.append(", \"partialOperations\": ").append(jsonList(o.partialOperations))
 					.append(", \"javaFiles\": ").append(o.javaFiles)
 					.append(", \"outputDirectory\": ").append(json("src/main/java/" + basePackage.replace('.', '/')
 							+ "/jobs/" + folderName(o.programId))).append("}");
@@ -872,5 +1068,51 @@ public class ProjectConverter {
 				m.append("- ").append(w).append("\n");
 		}
 		Files.write(reportDir.resolve("conversion_report.md"), m.toString().getBytes(StandardCharsets.UTF_8));
+	}
+
+	private static void populateCicsTelemetry(Outcome outcome, ProjectIndex.ProgramInfo info) {
+		List<com.res.cobol.cics.CicsCommand> cmds = com.res.cobol.cics.CicsCommandRegistry.getCurrentProgramCommands();
+		outcome.cicsCommands = new ArrayList<com.res.cobol.cics.CicsCommand>(cmds);
+		boolean hasBatchIo = false;
+		try {
+			String text = new String(Files.readAllBytes(info.file), StandardCharsets.UTF_8).toUpperCase(Locale.ROOT);
+			hasBatchIo = text.contains("FILE-CONTROL") || text.contains("SELECT ");
+		} catch (IOException ignored) {
+		}
+		if (cmds.isEmpty()) {
+			outcome.programType = "BATCH";
+			outcome.capabilityCoverage = 1.0;
+			outcome.generationStatus = "COMPLETE";
+			outcome.readyToRunEligible = true;
+			return;
+		}
+		outcome.programType = hasBatchIo ? "HYBRID" : "CICS_ONLINE";
+		double score = 0.0;
+		for (com.res.cobol.cics.CicsCommand cmd : cmds) {
+			if (cmd.getSupportLevel() == com.res.cobol.cics.CicsCommand.SupportLevel.SUPPORTED) {
+				score += 1.0;
+			} else if (cmd.getSupportLevel() == com.res.cobol.cics.CicsCommand.SupportLevel.PARTIAL) {
+				score += 0.5;
+				outcome.partialOperations.add(cmd.getOperation().name() + "@L" + cmd.getSourceLine());
+			} else {
+				outcome.unsupportedOperations.add(cmd.getOperation().name() + "@L" + cmd.getSourceLine());
+			}
+		}
+		outcome.capabilityCoverage = score / cmds.size();
+		if (!outcome.unsupportedOperations.isEmpty() || !outcome.partialOperations.isEmpty()) {
+			outcome.generationStatus = "PARTIAL";
+		} else {
+			outcome.generationStatus = "COMPLETE";
+		}
+		outcome.readyToRunEligible = outcome.unsupportedOperations.isEmpty();
+	}
+
+	private static String jsonList(List<String> items) {
+		StringBuilder b = new StringBuilder("[");
+		for (int i = 0; i < items.size(); i++) {
+			if (i > 0) b.append(", ");
+			b.append(json(items.get(i)));
+		}
+		return b.append("]").toString();
 	}
 }

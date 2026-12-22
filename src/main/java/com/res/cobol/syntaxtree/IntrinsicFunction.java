@@ -13,6 +13,8 @@ package com.res.cobol.syntaxtree;
 public class IntrinsicFunction extends com.res.cobol.RESNode implements Node {
    private Node parent;
    public NodeSequence nodeSequence;
+   public LeftmostCharacterPosition refModStart;
+   public Length refModLength;
 
    public IntrinsicFunction(NodeSequence n0) {
       nodeSequence = n0;

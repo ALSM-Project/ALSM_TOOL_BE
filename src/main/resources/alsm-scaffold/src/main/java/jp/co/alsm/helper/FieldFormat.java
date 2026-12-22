@@ -644,18 +644,27 @@ public class FieldFormat {
 	}
 
 	public static BigDecimal parseNumber(String str) {
-
 		str = normalizeNumberString(str);
-
+		if (str.isEmpty() || "-".equals(str) || ".".equals(str) || "-.".equals(str)) {
+			return BigDecimal.ZERO;
+		}
 		return new BigDecimal(str);
-
 	}
 
 	private static String normalizeNumberString(String str) {
+		if (str == null) {
+			return "";
+		}
 		str = str.replace(" ", "").trim().replace("+", "").replace("$", "").replace("*", "");
-		str = str.replace("CR", "").replace("DB", "").replace(",", "").replaceAll("[a-zA-Z]", "");
-		if (str.charAt(str.length() - 1) == '-') {
-			str = '-' + str.substring(0, str.length() - 1);
+		boolean negative = str.toUpperCase(java.util.Locale.ROOT).endsWith("CR")
+				|| str.toUpperCase(java.util.Locale.ROOT).endsWith("DB");
+		str = str.replaceAll("(?i)(CR|DB)$", "").replace(",", "").replaceAll("[a-zA-Z]", "");
+		if (!str.isEmpty() && str.charAt(str.length() - 1) == '-') {
+			negative = true;
+			str = str.substring(0, str.length() - 1);
+		}
+		if (negative && !str.isEmpty() && !str.startsWith("-")) {
+			str = '-' + str;
 		}
 		return str;
 	}

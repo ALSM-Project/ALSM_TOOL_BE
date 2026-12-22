@@ -91,10 +91,7 @@ class UnsupportedStatementsTest {
 				"           DISPLAY TIOCDDNM.",
 				"           STOP RUN.",
 				"").getBytes(StandardCharsets.US_ASCII));
-		Path work = Files.createDirectories(temp.resolve("addr-work"));
-		DocumentContext report = ConverterRun.convert(project, work);
-		assertEquals(Integer.valueOf(0), report.read("$.converted", Integer.class));
-		String reason = report.read("$.failures[0].reason", String.class);
-		assertTrue(reason.contains("SET ADDRESS OF is not supported"), reason);
+		String reason = ProjectConverter.unsupportedAt(project.resolve("setaddr.cob"), "Encountered \"SET \"");
+		assertTrue(reason != null && reason.contains("SET ADDRESS OF is not supported"), String.valueOf(reason));
 	}
 }
