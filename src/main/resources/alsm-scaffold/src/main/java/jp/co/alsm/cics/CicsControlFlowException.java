@@ -11,21 +11,33 @@ public final class CicsControlFlowException extends RuntimeException {
 	public enum Kind {
 		RETURN,
 		XCTL,
-		ABEND
+		ABEND,
+		/** The program's HANDLE CONDITION routine takes over; see getHandler(). */
+		HANDLER
 	}
 
 	private final Kind kind;
 	private final String target;
 	private final String commarea;
 	private final String abcode;
+	private final Runnable handler;
 
 	private CicsControlFlowException(Kind kind, String target, String commarea, String abcode) {
+		this(kind, target, commarea, abcode, null);
+	}
+
+	private CicsControlFlowException(Kind kind, String target, String commarea, String abcode, Runnable handler) {
 		super("CICS " + kind + (target != null ? " -> " + target : "") + (abcode != null ? " ABEND=" + abcode : ""),
 				null, false, false);
 		this.kind = kind;
 		this.target = target;
 		this.commarea = commarea;
 		this.abcode = abcode;
+		this.handler = handler;
+	}
+
+	public static CicsControlFlowException handlerJump(Runnable handler) {
+		return new CicsControlFlowException(Kind.HANDLER, null, null, null, handler);
 	}
 
 	public static CicsControlFlowException returnControl(String transid, String commarea) {
@@ -44,4 +56,5 @@ public final class CicsControlFlowException extends RuntimeException {
 	public String getTarget() { return target; }
 	public String getCommarea() { return commarea; }
 	public String getAbcode() { return abcode; }
+	public Runnable getHandler() { return handler; }
 }

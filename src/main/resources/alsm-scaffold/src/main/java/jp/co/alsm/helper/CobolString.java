@@ -43,7 +43,10 @@ public class CobolString {
 	
 	public CobolString(StringBuilder v){value=v;reset();}
 	
-	public String toString() {return value.toString();}
+	public String toString() {
+		if(!phrases.isEmpty()) runPhrases(true); // INSPECT REPLACING / CONVERTING run when the text is read
+		return value.toString();
+	}
 	
 	public CobolString append(CobolString cobolString){value=value.append(cobolString.toString());return this;}
 	
@@ -52,170 +55,225 @@ public class CobolString {
 	public CobolString append(char cobolString){value=value.append(cobolString);return this;}
 	
 	private boolean characters,all,leading,first;
-	private int beforeIndex=1,afterIndex=0;
 	private int tallyCount=0;
-	
+	private String pendingBefore=null,pendingAfter=null;
+
+	/** One phrase of an INSPECT statement, run together with the others in a single left-to-right scan. */
+	private static final class Phrase {
+		static final int CHARACTERS=0,ALL=1,LEADING=2,FIRST=3,CONVERT=4;
+		int kind;
+		String find,by;
+		String before,after;
+		boolean done;       // FIRST has replaced its occurrence
+		int leadingNext=-1; // where the next character of a LEADING run must start
+	}
+	private final java.util.ArrayList<Phrase> phrases=new java.util.ArrayList<>();
+
 	public void reset() {
 		characters=false;all=leading=first=false;
-		if(value!=null)
-			beforeIndex=value.length();
 		tallyCount=0;
+		pendingBefore=pendingAfter=null;
+		phrases.clear();
 	}
-	
-	private String applyBeforeAfter() {
-		return value.toString().substring(afterIndex,beforeIndex);
+
+	private Phrase phrase(String find,String by) {
+		Phrase p=new Phrase();
+		p.kind=characters?Phrase.CHARACTERS:all?Phrase.ALL:leading?Phrase.LEADING:first?Phrase.FIRST:Phrase.ALL;
+		p.find=find;p.by=by;
+		p.before=pendingBefore;p.after=pendingAfter;
+		pendingBefore=pendingAfter=null;
+		phrases.add(p);
+		return p;
 	}
-	
+
+	/**
+	 * Runs the phrases collected so far over the text, in one pass from the left: at each position the first phrase
+	 * that applies there wins, the characters it covers are not looked at again, and a character no phrase applies
+	 * to is left alone. Returns the number of matches (TALLYING) and rewrites the text (REPLACING, CONVERTING).
+	 */
+	private int runPhrases(boolean rewrite) {
+		String text=value.toString();
+		int n=text.length(),count=0;
+		int[] from=new int[phrases.size()],to=new int[phrases.size()];
+		for(int k=0;k<phrases.size();k++) {
+			Phrase p=phrases.get(k);
+			p.done=false;p.leadingNext=-1;
+			int start=0,end=n;
+			if(p.after!=null) {
+				int at=text.indexOf(p.after);
+				start=at<0?n:at+p.after.length();
+			}
+			if(p.before!=null) {
+				int at=text.indexOf(p.before,Math.min(start,n));
+				end=at<0?n:at;
+			}
+			from[k]=start;to[k]=Math.max(end,start);
+		}
+		StringBuilder out=new StringBuilder(n);
+		int pos=0;
+		while(pos<n) {
+			int used=0;
+			String put=null;
+			for(int k=0;k<phrases.size()&&used==0;k++) {
+				Phrase p=phrases.get(k);
+				if(pos<from[k]||pos>=to[k]) continue;
+				switch(p.kind) {
+				case Phrase.CHARACTERS:
+					used=1;put=p.by;
+					break;
+				case Phrase.CONVERT:
+					int at=p.find.indexOf(text.charAt(pos));
+					if(at>=0) {used=1;put=String.valueOf(p.by.charAt(at));}
+					break;
+				case Phrase.ALL:
+					if(!p.find.isEmpty()&&pos+p.find.length()<=to[k]&&text.startsWith(p.find,pos)) {used=p.find.length();put=p.by;}
+					break;
+				case Phrase.LEADING:
+					if(!p.find.isEmpty()&&(pos==from[k]||p.leadingNext==pos)&&pos+p.find.length()<=to[k]&&text.startsWith(p.find,pos)) {
+						used=p.find.length();put=p.by;p.leadingNext=pos+used;
+					}
+					break;
+				case Phrase.FIRST:
+					if(!p.done&&!p.find.isEmpty()&&pos+p.find.length()<=to[k]&&text.startsWith(p.find,pos)) {
+						used=p.find.length();put=p.by;p.done=true;
+					}
+					break;
+				}
+				if(used>0) count++;
+			}
+			if(used==0) {out.append(text.charAt(pos));pos++;}
+			else {
+				if(put!=null) out.append(put); else out.append(text,pos,pos+used);
+				pos+=used;
+			}
+		}
+		if(rewrite) {
+			value.setLength(0);
+			value.append(out);
+		}
+		phrases.clear();
+		return count;
+	}
+
 	public CobolString tally() {
-		tallyCount+=applyBeforeAfter().length();
+		phrase("",null).kind=Phrase.CHARACTERS;
 		return this;
 	}
-	
+
 	public CobolString tally(String thisStr) {
-		String val=applyBeforeAfter();
-		int i=0,j=0;
-		if(characters)
-			return tally();
-		else
-		if(all) {
-			do{
-				if((j=val.indexOf(thisStr,j))<0) break;
-				j=j+thisStr.length();++i;
-			} while(j<val.length());
-		} else
-			if(leading) {
-				int k=0;
-				do{
-					if((j=val.indexOf(thisStr,k))!=k) break;
-					i++;k=j+thisStr.length();
-				} while(k<val.length());
-			} 
-		tallyCount+=i;
+		phrase(thisStr,null);
 		return this;
 	}
-	
-	
+
 	public int tallyCount() {
-		return tallyCount;
+		tallyCount+=runPhrases(false);
+		int total=tallyCount;
+		tallyCount=0;
+		return total;
 	}
-	
-	
+
 	public int length() {
 		return value.length();
 	}
-	
+
 	public CobolString before(String beforeStr) {
-		beforeIndex=(((i=value.toString().indexOf(beforeStr))<0)?0:i);
+		pendingBefore=beforeStr;
 		return this;
 	}
-	
+
 	public CobolString before(char beforeStr) {
-		beforeIndex=(((i=value.toString().indexOf(beforeStr))<0)?0:i);
-		return this;
+		return before(String.valueOf(beforeStr));
 	}
-	
+
 	public CobolString after(String afterStr) {
-		afterIndex=(((i=value.indexOf(afterStr))<0)?
-					value.length():(i+afterStr.length()));
+		pendingAfter=afterStr;
 		return this;
 	}
 
 	public CobolString after(char afterStr) {
-		afterIndex=(((i=value.toString().indexOf(afterStr))<0)?
-					value.length():(i+1));
-		return this;
+		return after(String.valueOf(afterStr));
 	}
-	
+
+	/** REPLACING CHARACTERS BY x. */
 	public CobolString replace(String byStr) {
-		value.replace(afterIndex, beforeIndex, applyBeforeAfter().replaceAll(".",byStr));
+		phrase("",byStr).kind=Phrase.CHARACTERS;
 		return this;
 	}
 	public CobolString replace(char byStr) {
 		return replace(String.valueOf(byStr));
 	}
-	
+
 	public CobolString replace(String replaceStr,String byStr) {
-		String val=applyBeforeAfter();
-		if(all){
-			val=val.replace(replaceStr,byStr);
-		}
-		else 
-			if(leading){
-				StringBuilder val2=new StringBuilder(val);
-				int j=0,k=0;i=0;
-				do{
-					if((j=val2.indexOf(replaceStr,k))!=k) break;
-					val2=val2.replace(k, k+replaceStr.length(), byStr);
-					k=j+byStr.length();
-				} while(k<val2.length());
-				val=val2.toString();
-			} else
-				if(first) {
-					val=val.replaceFirst(replaceStr, byStr);
-				}
-		value.replace(afterIndex, beforeIndex, val);
+		phrase(replaceStr,byStr);
 		return this;
 	}
 
 	public CobolString replace(char replaceStr,char byStr) {
 		return replace(String.valueOf(replaceStr),String.valueOf(byStr));
 	}
-	
+
 	public CobolString replace(String replaceStr,char byStr) {
 		return replace(replaceStr,String.valueOf(byStr));
 	}
-	
+
 	public CobolString replace(char replaceStr,String byStr) {
 		return replace(String.valueOf(replaceStr),byStr);
 	}
-	
 
 	public CobolString first() {
 		first=true;all=false;leading=false;characters=false;
 		return this;
 	}
-	
+
 	public CobolString leading() {
 		all=false;leading=true;characters=false;first=false;
 		return this;
 	}
-	
+
 	public CobolString all() {
 		all=true;leading=false;characters=false;first=false;
 		return this;
 	}
-	
+
 	public CobolString characters() {
 		characters=true;all=false;leading=false;first=false;
 		return this;
 	}
-	
+
 	public CobolString convert(String from,String to) {
-		if(value!=null) {
-			int j;
-			for(i=0;i<value.length();++i){
-				if((j=from.indexOf(value.charAt(i)))>=0){
-					value.setCharAt(i,to.charAt(j));
-				}
-			}
-		}
+		Phrase p=new Phrase();
+		p.kind=Phrase.CONVERT;p.find=from;p.by=to;
+		p.before=pendingBefore;p.after=pendingAfter;
+		pendingBefore=pendingAfter=null;
+		phrases.add(p);
 		return this;
 	}
-	
+
 	int i=0;
 
+	/**
+	 * MOVE to ITEM(start:length): the characters from j to k are replaced by the text, padded with spaces or cut to
+	 * the length of the range, so the item keeps its size (the text used to shrink or grow the item).
+	 */
 	public CobolString refMod(String string, int j, int k) {
-		value.replace(j, k, string);
+		String text = string == null ? "" : string;
+		int from = Math.max(j, 0);
+		int to = Math.max(k, from);
+		while (value.length() < to)
+			value.append(' ');
+		StringBuilder fixed = new StringBuilder(to - from);
+		fixed.append(text.length() > to - from ? text.substring(0, to - from) : text);
+		while (fixed.length() < to - from)
+			fixed.append(' ');
+		value.replace(from, to, fixed.toString());
 		return this;
 	}
 
 	public CobolString refMod(char _char, int j, int k) {
-		value.replace(j, k, String.valueOf(_char));
-		return this;
+		return refMod(String.valueOf(_char), j, k);
 	}
 	public CobolString refMod(byte[] bytes, int j, int k) {
-		value.replace(j, k, new String(bytes));
-		return this;
+		return refMod(new String(bytes), j, k);
 	}
 	
 
@@ -243,12 +301,43 @@ public class CobolString {
 	}
 	
 	public CobolString unString() {
+		return unString(1);
+	}
+
+	/** UNSTRING ... WITH POINTER p: scanning starts at character p (1-based) of the source. */
+	public CobolString unString(int pointer) {
 		prevMatchStart=unstringTally=0;
-		if(value==null||value.length()<=0||delimBy==null) return this;
+		unstringDone=false;
+		unstringBadPointer=false;
+		if(value==null||value.length()<=0) return this;
+		unstringBadPointer=pointer<1||pointer>value.length();
+		prevMatchStart=Math.max(pointer-1,0);
+		if(delimBy==null) return this;
 		matcher=Pattern.compile(delimBy).matcher(value.toString());
-		prevMatchStart=0;
+		matcher.region(Math.min(prevMatchStart,value.length()),value.length());
 		return this;
 	}
+
+	private boolean unstringDone = false;
+
+	/**
+	 * Whether another receiving field gets data. Once the source is used up, the fields still to come are left as
+	 * they were and do not count in TALLYING.
+	 */
+	public boolean moreUnString() {
+		return !unstringDone && prevMatchStart < value.length();
+	}
+
+	/**
+	 * ON OVERFLOW of UNSTRING: the pointer was outside the source, or every receiving field is filled and part of the
+	 * source has not been examined.
+	 */
+	public void assertNoOverflow() throws OverflowException {
+		if(unstringBadPointer||moreUnString())
+			throw new OverflowException("Overflow in Unstring of "+value+" occurred.");
+	}
+
+	private boolean unstringBadPointer = false;
 	private String lastUnstring = null;
 	private String lastUnstringDelim = null;
 	private int unstringTally = 0;
@@ -269,6 +358,7 @@ public class CobolString {
 				lastUnstringDelim="";
 				lastUnstring=value.substring(prevMatchStart);
 				prevMatchStart=value.length();
+				unstringDone=true;
 			}
 		}
 		unstringTally++;
@@ -314,8 +404,9 @@ public class CobolString {
 		if(getUnStringTally() <= j) throw new OverflowException("Overflow in Unstring of "+value+" occurred.");
 	}
 
+	/** The pointer after UNSTRING: the (1-based) position of the first character not examined. */
 	public int getUnStringPointer() {
-		return prevMatchStart;
+		return prevMatchStart+1;
 	}
 
 }

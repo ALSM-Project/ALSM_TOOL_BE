@@ -64,7 +64,8 @@ final class GeneratedJava {
 		List<String> sources = new ArrayList<String>();
 		for (String f : new String[] { "common/Record.java", "common/Constant.java", "helper/Compare.java",
 				"helper/CobolFunction.java", "helper/FieldFormat.java", "helper/StringHelper.java",
-				"helper/InvalidFormatException.java" })
+				"helper/InvalidFormatException.java", "helper/NumericEdit.java", "common/SizeError.java",
+				"helper/CobolString.java", "common/OverflowException.java" })
 			sources.add(runtime.resolve(f).toAbsolutePath().toString());
 		sources.add(pkgDir.resolve(className + "Model.java").toString());
 		sources.add(pkgDir.resolve("Checks.java").toString());
@@ -78,7 +79,31 @@ final class GeneratedJava {
 				"	public static java.math.BigDecimal asBigDecimal(Object v) { return new java.math.BigDecimal(asString(v).trim()); }",
 				"	public static int asInt(Object v) { return asBigDecimal(v).intValue(); }",
 				"	public static long asLong(Object v) { return asBigDecimal(v).longValue(); }",
-				"	public static double asDouble(Object v) { return asBigDecimal(v).doubleValue(); }", "}", "")
+				"	public static double asDouble(Object v) { return asBigDecimal(v).doubleValue(); }",
+				"	public static String display(Object v, int intDigits, int scale, boolean signed) {",
+				"		java.math.BigDecimal f = fit(asBigDecimal(v), intDigits, scale, signed);",
+				"		StringBuilder t = new StringBuilder(f.unscaledValue().abs().toString());",
+				"		while (t.length() < intDigits + scale) t.insert(0, '0');",
+				"		if (scale > 0) t.insert(t.length() - scale, '.');",
+				"		return (signed ? (f.signum() < 0 ? \"-\" : \"+\") : \"\") + t;",
+				"	}",
+				"	public static java.math.BigDecimal fit(java.math.BigDecimal v, int intDigits, int scale, boolean signed) {",
+				"		java.math.BigInteger u = v.setScale(scale, java.math.RoundingMode.DOWN).unscaledValue();",
+				"		java.math.BigInteger kept = u.abs().mod(java.math.BigInteger.TEN.pow(intDigits + scale));",
+				"		return new java.math.BigDecimal(signed && u.signum() < 0 ? kept.negate() : kept, scale);",
+				"	}",
+				"	public static String displayNative(Object v, int scale, int bytes, boolean signed) { return String.valueOf(v); }",
+				"	public static String splice(String t, Object v, int from, int to) { return t; }",
+				"	public static String unsigned(String t) { return t; }",
+				"	public static boolean available(String p) { return true; }",
+				"	public static int returnCode() { return 0; }",
+				"	public static void returnCode(int v) { }",
+				"	public static String slice(Object v, int from, int to) { String t = v == null ? \"\" : v.toString(); int s = Math.max(from, 0); int e = to < 0 ? Math.max(t.length(), s) : Math.max(to, s); StringBuilder b = new StringBuilder(t); while (b.length() < e) b.append(' '); return b.substring(s, e); }",
+				"	public static String alnum(String v, int n) { StringBuilder b = new StringBuilder(v == null ? \"\" : v); while (b.length() < n) b.append(' '); return b.substring(0, n); }",
+				"	public static String overlay(String c, String r) { return r == null ? c : (c == null || c.length() <= r.length() ? r : r + c.substring(r.length())); }",
+				"	public static java.math.BigDecimal fit(java.math.BigDecimal v, int intDigits, int scale, boolean signed, Object current) {",
+				"		return fit(v, intDigits, scale, signed);",
+				"	}", "}", "")
 				.getBytes(StandardCharsets.UTF_8));
 		sources.add(config.resolve("CallSupport.java").toString());
 

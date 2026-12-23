@@ -425,10 +425,57 @@ public final class CicsRuntime {
 
 	public void abend(String abcode) {
 		rollback();
-		if (abendHandler != null) {
-			abendHandler.run();
+		// The handler is cancelled while it runs, so an ABEND inside the abend routine ends the task.
+		Runnable handler = abendHandler;
+		abendHandler = null;
+		if (handler != null) {
+			handler.run();
 		}
 		throw CicsControlFlowException.abend(abcode);
+	}
+
+	/**
+	 * After a command that failed without RESP or NOHANDLE: the routine of HANDLE CONDITION for that condition
+	 * (or for ERROR) takes over, unwinding the code that raised it.
+	 */
+	public void dispatchCondition() {
+		if (eibresp == CicsResponse.NORMAL) {
+			return;
+		}
+		Runnable handler = conditionHandlers.get(conditionName(eibresp));
+		if (handler == null) {
+			handler = conditionHandlers.get("ERROR");
+		}
+		if (handler != null) {
+			throw CicsControlFlowException.handlerJump(handler);
+		}
+	}
+
+	private static String conditionName(int resp) {
+		switch (resp) {
+		case CicsResponse.EOF: return "EOF";
+		case CicsResponse.FILENOTFOUND: return "FILENOTFOUND";
+		case CicsResponse.NOTFND: return "NOTFND";
+		case CicsResponse.DUPREC: return "DUPREC";
+		case CicsResponse.DUPKEY: return "DUPKEY";
+		case CicsResponse.INVREQ: return "INVREQ";
+		case CicsResponse.IOERR: return "IOERR";
+		case CicsResponse.NOSPACE: return "NOSPACE";
+		case CicsResponse.NOTOPEN: return "NOTOPEN";
+		case CicsResponse.ENDFILE: return "ENDFILE";
+		case CicsResponse.ILLOGIC: return "ILLOGIC";
+		case CicsResponse.LENGERR: return "LENGERR";
+		case CicsResponse.QZERO: return "QZERO";
+		case CicsResponse.ITEMERR: return "ITEMERR";
+		case CicsResponse.PGMIDERR: return "PGMIDERR";
+		case CicsResponse.TRANSIDERR: return "TRANSIDERR";
+		case CicsResponse.ENDDATA: return "ENDDATA";
+		case CicsResponse.MAPFAIL: return "MAPFAIL";
+		case CicsResponse.QIDERR: return "QIDERR";
+		case CicsResponse.DISABLED: return "DISABLED";
+		case CicsResponse.LOCKED: return "LOCKED";
+		default: return "ERROR";
+		}
 	}
 
 	public void handleCondition(String condition, Runnable handler) {

@@ -167,6 +167,8 @@ public final class CicsNormalizer {
 		COMMANDS.put("HANDLE_AID", new CommandSpec(words("HANDLE", "AID"), null, null, opt("PA1"), opt("PA2"),
 				opt("PF1"), opt("ENTER"), opt("CLEAR"), opt("ANYKEY")));
 		COMMANDS.put("HANDLE_CONDITION", new CommandSpec(words("HANDLE", "CONDITION"), null, null, opt("QIDERR")));
+		COMMANDS.put("HANDLE_ABEND", new CommandSpec(words("HANDLE", "ABEND"), null, null, opt("LABEL"), opt("PROGRAM"),
+				flag("CANCEL"), flag("RESET")));
 	}
 
 	/** Option spellings CICS accepts that the grammar only knows under another name. */
@@ -345,6 +347,8 @@ public final class CicsNormalizer {
 				return "HANDLE_AID";
 			if (names.contains("CONDITION"))
 				return "HANDLE_CONDITION";
+			if (names.contains("ABEND"))
+				return "HANDLE_ABEND";
 			return null;
 		case "READQ":
 		case "WRITEQ":
@@ -1311,6 +1315,9 @@ public final class CicsNormalizer {
 			CicsCommand cmd = parseCicsCommand(cmdId, body, start[0] + 1, origBlock.toString());
 			CicsCommandRegistry.register(cmd);
 			cicsCommands.add(cmd);
+			if (cmd.getOperation() == CicsCommand.OperationType.HANDLE_CONDITION
+					|| cmd.getOperation() == CicsCommand.OperationType.HANDLE_ABEND)
+				CicsCommandRegistry.markHandlersUsed();
 
 			int indent = prefix.trim().isEmpty() ? start[1] : prefix.length() - prefix.replaceAll("^\\s+", "").length();
 			String lead = prefix.trim();
@@ -1408,6 +1415,7 @@ public final class CicsNormalizer {
 		case "HANDLE":
 			if (flags.contains("AID")) return CicsCommand.OperationType.HANDLE_AID;
 			if (flags.contains("CONDITION")) return CicsCommand.OperationType.HANDLE_CONDITION;
+			if (flags.contains("ABEND")) return CicsCommand.OperationType.HANDLE_ABEND;
 			return CicsCommand.OperationType.UNKNOWN;
 		case "IGNORE": return CicsCommand.OperationType.IGNORE_CONDITION;
 		case "ABEND": return CicsCommand.OperationType.ABEND;
@@ -1460,7 +1468,19 @@ public final class CicsNormalizer {
 		}
 	}
 
+	private static final Pattern SET_ADDRESS_TARGET = Pattern
+			.compile("(?i)^\\s*SET\\s+ADDRESS\\s+OF\\s+([A-Za-z0-9][A-Za-z0-9-]*)\\s+TO\\s+(.*?)\\.?\\s*$");
+	private static final Pattern LEVEL_01 = Pattern.compile("(?i)^\\s*01\\s+([A-Za-z0-9][A-Za-z0-9-]*)\\b.*");
+
+	/**
+	 * SET ADDRESS OF points a LINKAGE item at storage outside the program (a pointer, or a control block of the
+	 * operating system such as the TIOT). Java has no such storage, so the item is bound to storage that holds
+	 * nothing: it reads as binary zeros, which is how a walk over a control-block chain (PERFORM UNTIL
+	 * END-OF-TIOT) ends at once instead of running forever over blanks. A SET ... TO ADDRESS OF x, the way a CICS
+	 * program reaches its COMMAREA, is left alone.
+	 */
 	private static void rewriteSetAddressOf(List<String> lines, List<Change> changes) {
+		Set<String> linkage = linkageRecords(lines);
 		for (int i = 0; i < lines.size(); i++) {
 			String area = codeArea(lines.get(i));
 			Matcher m = SET_ADDRESS_OF.matcher(area);
@@ -1468,9 +1488,36 @@ public final class CicsNormalizer {
 				continue;
 			String indent = m.group(1);
 			String tail = area.trim().endsWith(".") ? "." : "";
-			lines.set(i, withArea(lines.get(i), indent + "CONTINUE" + tail));
-			changes.add(new Change("UNSUPPORTED_POINTER_SET", i + 1, "SET ADDRESS OF pointer statement neutralized"));
+			Matcher target = SET_ADDRESS_TARGET.matcher(area);
+			boolean emptyStorage = target.matches() && linkage.contains(target.group(1).toUpperCase(Locale.ROOT))
+					&& !target.group(2).trim().toUpperCase(Locale.ROOT).startsWith("ADDRESS");
+			lines.set(i, withArea(lines.get(i), emptyStorage
+					? indent + "MOVE LOW-VALUES TO " + target.group(1) + tail
+					: indent + "CONTINUE" + tail));
+			changes.add(new Change("UNSUPPORTED_POINTER_SET", i + 1, emptyStorage
+					? "SET ADDRESS OF pointer statement replaced: the item has no storage outside the program and reads as low-values"
+					: "SET ADDRESS OF pointer statement neutralized"));
 		}
+	}
+
+	/** Names of the 01-level records of the LINKAGE SECTION. */
+	private static Set<String> linkageRecords(List<String> lines) {
+		Set<String> names = new HashSet<String>();
+		boolean inLinkage = false;
+		for (String line : lines) {
+			String area = codeArea(line);
+			String upper = area.trim().toUpperCase(Locale.ROOT);
+			if (upper.startsWith("LINKAGE SECTION"))
+				inLinkage = true;
+			else if (upper.startsWith("PROCEDURE DIVISION"))
+				break;
+			else if (inLinkage) {
+				Matcher level = LEVEL_01.matcher(area);
+				if (level.matches())
+					names.add(level.group(1).toUpperCase(Locale.ROOT));
+			}
+		}
+		return names;
 	}
 
 	private static int[] locate(int[] lineStart, int pos) {

@@ -40,6 +40,7 @@ public final class CicsCommand {
 		ASKTIME,
 		FORMATTIME,
 		HANDLE_CONDITION,
+		HANDLE_ABEND,
 		HANDLE_AID,
 		IGNORE_CONDITION,
 		ABEND,

@@ -16,6 +16,7 @@ src/main/java/jp/co/alsm/common/IModel.java
 src/main/java/jp/co/alsm/common/InvalidKeyException.java
 src/main/java/jp/co/alsm/common/OverflowException.java
 src/main/java/jp/co/alsm/common/Record.java
+src/main/java/jp/co/alsm/common/SizeError.java
 src/main/java/jp/co/alsm/common/SqlDto.java
 src/main/java/jp/co/alsm/common/SqlSupport.java
 src/main/java/jp/co/alsm/common/TransactionHandler.java
@@ -28,6 +29,7 @@ src/main/java/jp/co/alsm/helper/CobolString.java
 src/main/java/jp/co/alsm/helper/CobolSupport.java
 src/main/java/jp/co/alsm/helper/Compare.java
 src/main/java/jp/co/alsm/helper/FieldFormat.java
+src/main/java/jp/co/alsm/helper/NumericEdit.java
 src/main/java/jp/co/alsm/helper/InvalidFormatException.java
 src/main/java/jp/co/alsm/helper/MultipleResourceBundle.java
 src/main/java/jp/co/alsm/helper/PropertiesHelper.java

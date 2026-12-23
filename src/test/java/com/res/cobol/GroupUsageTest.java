@@ -75,10 +75,11 @@ class GroupUsageTest {
 		assertFalse(model.contains("The translator only writes a Model"), "fallback Model written:\n" + model);
 		assertTrue(model.contains("private CompVariables compVariables;"), model);
 		assertTrue(model.contains("private Comp3Variables comp3Variables;"), model);
-		// The children take the group's USAGE: laid out like an item that says COMP / COMP-3 itself.
-		assertTrue(model.contains("crCnt = record.subSequence(0,4).withFormat(\"S9(4)\").withOption(\"COMP\");"), model);
-		assertTrue(model.contains("trCnt = record.subSequence(4,8).withFormat(\"S9(4)\").withOption(\"COMP\");"), model);
-		assertTrue(model.contains("wsTotalAmt = record.subSequence(0,11).withFormat(\"S9(9)V99\").withOption(\"COMP-3\");"),
+		// The children take the group's USAGE: laid out like an item that says COMP / COMP-3 itself, in COBOL's
+		// own bytes (S9(4) COMP is 2, S9(9)V99 COMP-3 is 6).
+		assertTrue(model.contains("crCnt = record.subSequence(0,2).withFormat(\"S9(4)\").withOption(\"COMP\");"), model);
+		assertTrue(model.contains("trCnt = record.subSequence(2,4).withFormat(\"S9(4)\").withOption(\"COMP\");"), model);
+		assertTrue(model.contains("wsTotalAmt = record.subSequence(0,6).withFormat(\"S9(9)V99\").withOption(\"COMP-3\");"),
 				model);
 		// INITIALIZE COMP3-VARIABLES zeroes its packed item (it used to be left as it was).
 		int initialize = tasklet.indexOf("model.setWsTrnAmt(");

@@ -68,7 +68,8 @@ public class _Math {
 		return arg1/arg2;
 	}
 	public static BigDecimal divide(BigDecimal arg1,double arg2) {
-		return arg1.divide(getBigDecimal(arg2), RoundingMode.HALF_UP);
+		// 18 decimals like the other overloads: the receiving item truncates (DIVIDE 7 INTO 123.45 GIVING S9(3)V99 is 17.63).
+		return arg1.setScale(18,RoundingMode.HALF_UP).divide(getBigDecimal(arg2).setScale(18,RoundingMode.HALF_UP), RoundingMode.HALF_UP);
 	}
 	public static BigDecimal divide(double arg1,BigDecimal arg2) {
 		return getBigDecimal(arg1/arg2.doubleValue()).setScale(18,RoundingMode.HALF_UP);
@@ -112,7 +113,19 @@ public class _Math {
 		return java.lang.Math.pow(arg1,arg2);
 	}
 	public static BigDecimal pow(BigDecimal arg1,BigDecimal arg2) {
-		return arg1.pow(arg2.intValue()).setScale(18,RoundingMode.HALF_UP);
+		BigDecimal exponent = arg2.stripTrailingZeros();
+		if (exponent.scale() <= 0 && exponent.abs().compareTo(BigDecimal.valueOf(999)) <= 0) {
+			// a whole exponent is exact, a negative one is 1 / a ** n
+			int n = exponent.intValue();
+			if (n >= 0)
+				return arg1.pow(n).setScale(18,RoundingMode.HALF_UP);
+			return BigDecimal.ONE.divide(arg1.pow(-n), 18, RoundingMode.HALF_UP);
+		}
+		// a fractional exponent (C ** 0.5) was cut to its whole part, so 12.34 ** 0.5 came out as 1
+		double value = java.lang.Math.pow(arg1.doubleValue(), arg2.doubleValue());
+		if (Double.isNaN(value) || Double.isInfinite(value))
+			return BigDecimal.ZERO;
+		return new BigDecimal(value).setScale(18,RoundingMode.HALF_UP);
 	}
 	private static BigDecimal getBigDecimal(double arg2) {
 		return new BigDecimal(arg2).setScale(18,RoundingMode.HALF_UP);

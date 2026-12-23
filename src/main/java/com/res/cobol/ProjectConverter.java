@@ -742,23 +742,60 @@ public class ProjectConverter {
 				init = " = BigDecimal.ZERO";
 			else if (type.equals("String"))
 				init = " = \"\"";
+			int textLength = type.equals("String") ? alphanumericLength(pic) : 0;
+			if (textLength > 0)
+				// PIC X(n) always holds n characters: spaces when there is no VALUE, padded when the VALUE is shorter.
+				init = " = jp.co.alsm.config.CallSupport.alnum(" + (init.isEmpty() ? "\"\"" : init.substring(3)) + ", "
+						+ textLength + ")";
 			fields.append("\n  private ").append(type).append(' ').append(name).append(init).append(";\n");
 			if (!type.equals("String"))
-				fields.append(numericSetters(type, name));
+				fields.append(numericSetters(type, name, pictureDimensions(pic)));
 			else
-				fields.append(textSetters(name));
+				fields.append(textSetters(name, textLength));
 		}
 		return fields.toString();
+	}
+
+	/** {integer digits, decimals, signed} of a plain numeric picture such as S9(5)V99, else null. */
+	static int[] pictureDimensions(String pic) {
+		String p = pic.toUpperCase(Locale.ROOT);
+		if (!p.matches("S?(9(\\(\\d+\\))?)+(V(9(\\(\\d+\\))?)*)?"))
+			return null;
+		boolean signed = p.startsWith("S");
+		int[] digits = { 0, 0 };
+		int part = 0;
+		java.util.regex.Matcher m = java.util.regex.Pattern.compile("V|9(?:\\((\\d+)\\))?").matcher(p);
+		while (m.find()) {
+			if (m.group().equals("V"))
+				part = 1;
+			else
+				digits[part] += m.group(1) == null ? 1 : Integer.parseInt(m.group(1));
+		}
+		return new int[] { digits[0], digits[1], signed ? 1 : 0 };
 	}
 
 	/**
 	 * ACCEPT into a PIC X item hands the setter a char, which Java would widen to int (or refuse for a
 	 * String-only setter). Lombok writes no setter once one of that name exists, so both are written here.
 	 */
-	private static String textSetters(String name) {
+	private static String textSetters(String name, int length) {
 		String setter = "set" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
-		return "\n  public void " + setter + "(String value) {\n    this." + name + " = value;\n  }\n"
-				+ "\n  public void " + setter + "(char value) {\n    this." + name + " = String.valueOf(value);\n  }\n";
+		String fit = length > 0 ? "jp.co.alsm.config.CallSupport.alnum(%s, " + length + ")" : "%s";
+		return "\n  public void " + setter + "(String value) {\n    this." + name + " = " + String.format(fit, "value")
+				+ ";\n  }\n" + "\n  public void " + setter + "(char value) {\n    this." + name + " = "
+				+ String.format(fit, "String.valueOf(value)") + ";\n  }\n";
+	}
+
+	/** Length of a plain PIC X / A picture such as X(30) or XX, else 0 (also 0 above 32768). */
+	static int alphanumericLength(String pic) {
+		String p = pic.toUpperCase(Locale.ROOT);
+		if (!p.matches("[XA](\\(\\d+\\))?([XA](\\(\\d+\\))?)*"))
+			return 0;
+		int total = 0;
+		java.util.regex.Matcher m = java.util.regex.Pattern.compile("[XA](?:\\((\\d+)\\))?").matcher(p);
+		while (m.find())
+			total += m.group(1) == null ? 1 : Integer.parseInt(m.group(1));
+		return total <= 32768 ? total : 0;
 	}
 
 	/**
@@ -766,9 +803,13 @@ public class ProjectConverter {
 	 * String and the other numeric types. Lombok writes no setter once one of that name exists, so
 	 * all of them are written here.
 	 */
-	private static String numericSetters(String type, String name) {
+	private static String numericSetters(String type, String name, int[] picture) {
 		String setter = "set" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
-		String fromDecimal = type.equals("int") ? "value.intValue()" : type.equals("long") ? "value.longValue()" : "value";
+		// A MOVE keeps only what the picture holds: decimals are cut, high-order digits dropped, an unsigned item
+		// loses its sign. picture is {integer digits, decimals, 1 if signed}, null when the picture is not plain.
+		String fitted = picture == null ? "value" : "jp.co.alsm.config.CallSupport.fit(value, " + picture[0] + ", "
+				+ picture[1] + ", " + (picture[2] == 1) + ", this." + name + ")";
+		String fromDecimal = type.equals("int") ? fitted + ".intValue()" : type.equals("long") ? fitted + ".longValue()" : fitted;
 		StringBuilder s = new StringBuilder();
 		s.append("\n  public void ").append(setter).append("(BigDecimal value) {\n    this.").append(name).append(" = ")
 				.append(fromDecimal).append(";\n  }\n");
