@@ -76,4 +76,25 @@ class LeadingStatementsTest {
 		assertTrue(java.contains("if (!calledBySubprogram__ && jobParameters != null && jobParameters.get(\"PARM\") != null)"), java);
 		assertTrue(java.contains("calledBySubprogram__ = true;"), java);
 	}
+
+	@Test
+	void dfhcommareaIsLoadedFromTheIncomingCommarea() throws Exception {
+		String java = tasklet("COMMIN",
+				"       IDENTIFICATION DIVISION.",
+				"       PROGRAM-ID. COMMIN.",
+				"       DATA DIVISION.",
+				"       WORKING-STORAGE SECTION.",
+				"       01  WS-KEEP  PIC X(10).",
+				"       LINKAGE SECTION.",
+				"       01  DFHCOMMAREA  PIC X(100).",
+				"       PROCEDURE DIVISION.",
+				"           IF EIBCALEN = 0",
+				"               MOVE SPACES TO WS-KEEP",
+				"           ELSE",
+				"               MOVE DFHCOMMAREA(1:EIBCALEN) TO WS-KEEP",
+				"           END-IF.",
+				"           EXEC CICS RETURN END-EXEC.");
+		assertTrue(java.contains("getIncomingCommarea()"), java);
+		assertTrue(java.indexOf("getEibcalen()") < java.indexOf("getIncomingCommarea()"), java);
+	}
 }
