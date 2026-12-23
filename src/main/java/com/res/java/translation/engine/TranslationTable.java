@@ -130,6 +130,12 @@ public class TranslationTable {
 			arg2.type=Constants.INTEGER;
 		}
 		if(op<0||op>=DOIDOP_OPERATION.length) op = 0;//reset to add()
+		if(op==DIVIDE_OP&&Math.max(arg1.type,arg2.type)<CobolSymbol.BIGDECIMAL) {
+			// COBOL divides decimals: 2768 / 3 is 922.666..., not the 922 Java gives int by int.
+			Cobol2Java.getInstance().expressionType=CobolSymbol.BIGDECIMAL;
+			return "jp.co.alsm.helper._Math.divide(java.math.BigDecimal.valueOf("+arg1.toString()
+					+"), java.math.BigDecimal.valueOf("+arg2.toString()+"))";
+		}
 		if(Math.max(arg1.type,arg2.type)>=CobolSymbol.BIGDECIMAL)
 				return DOIDOP_OPERATION[op].replace("%1",arg1.toString()).replace("%2", arg2.toString());
 		else return DO_NATIVE_OP_OPERATION[op].replace("%1",arg1.toString()).replace("%2", arg2.toString());
@@ -379,7 +385,19 @@ public class TranslationTable {
 		}
 		else {
 			if(isSpecialMove){
-				if(rhs.getIsFormat()) {
+				if(rhs.getSubstringWorkSpace()!=null&&!rhs.getSubstringWorkSpace().isEmpty()) {
+					// ITEM(start:length) is those characters as text: formatting it again as the whole item
+					// padded NUM(1:2) to 00000012.
+					exprString=NameUtil.getJavaName(rhs,false);
+					rhsType=Constants.STRING;
+				}
+				else if(storedDigits(rhs)) {
+					// MOVE of an unsigned DISPLAY numeric item to an alphanumeric one copies its characters
+					// (a screen field holding "ABC" or blanks keeps them), not the number they parse to.
+					exprString=NameUtil.getJavaName(rhs,false).replaceAll("\\(\\)$","Raw()");
+					rhsType=Constants.STRING;
+				}
+				else if(rhs.getIsFormat()) {
 					exprString=NameUtil.getFormatName2(rhs,false).replace("%0",NameUtil.getJavaName(rhs,false));
 					rhsType=Constants.STRING;
 				}
@@ -455,6 +473,9 @@ public class TranslationTable {
 
 	public String converSymbolToStringType(SymbolProperties symbol) {
 		Cobol2Java.getInstance().expressionType=CobolSymbol.STRING;
+		// ITEM(start:length) is already the text of those characters; formatting it again as the item pads it.
+		if(symbol.getSubstringWorkSpace()!=null&&!symbol.getSubstringWorkSpace().isEmpty())
+			return NameUtil.getJavaName(symbol, false);
 		if(symbol.getJavaType().type<CobolSymbol.STRING&&symbol.getIsFormat())
 			return NameUtil.getFormatName2(symbol,true).replace("%0",
 				NameUtil.getJavaName(symbol, false));
@@ -470,6 +491,8 @@ public class TranslationTable {
 
 	public String convertToStringType(String rhs,SymbolProperties symbol) {
 		Cobol2Java.getInstance().expressionType=CobolSymbol.STRING;
+		if(symbol.getSubstringWorkSpace()!=null&&!symbol.getSubstringWorkSpace().isEmpty())
+			return rhs;
 		if(symbol.getJavaType().type<CobolSymbol.STRING&&symbol.getIsFormat()) 
 			return NameUtil.getFormatName2(symbol,true).replace("%0",
 				rhs);
@@ -534,7 +557,38 @@ public class TranslationTable {
 		return(reverse?REVERSE_OP[op]:op);
 	}
 	
+	private static boolean storedDigits(SymbolProperties p) {
+		return p != null && !p.isOccurs() && !p.isAParentInOccurs()
+				&& p.getDataUsage() == com.res.java.lib.CobolSymbol.DISPLAY && p.getPictureString() != null
+				&& p.getPictureString().matches("(?i)9+(\\(\\d+\\))?")
+				&& NameUtil.getJavaName(p, false).matches("(?s).*\\.get[A-Za-z0-9_]+\\(\\)");
+	}
+
+	/**
+	 * An unsigned DISPLAY numeric item compared with SPACES or with text that is not a number ("*", "ABC") is its
+	 * stored characters, not the number they parse to: a blank or starred screen field is not zero.
+	 */
+	private static ExpressionString asStoredText(ExpressionString item, ExpressionString other) {
+		SymbolProperties p = item.props;
+		if (p == null || p.isOccurs() || p.isAParentInOccurs() || p.getDataUsage() != com.res.java.lib.CobolSymbol.DISPLAY
+				|| p.getPictureString() == null || !p.getPictureString().matches("(?i)9+(\\(\\d+\\))?"))
+			return item;
+		String text = item.toString();
+		String o = other.toString();
+		boolean textual = o.equals("\" \"") || (o.matches("(?s)\"[^\"]*\"") && !o.matches("\"[0-9]*\""));
+		if (!textual || !text.matches("(?s).*\\.get[A-Za-z0-9_]+\\(\\)"))
+			return item;
+		ExpressionString raw = new ExpressionString(item);
+		raw.literal = new StringBuffer(text.replaceAll("\\(\\)$", "Raw()"));
+		raw.props = null;
+		raw.length = item.length;
+		raw.type = com.res.java.lib.CobolSymbol.STRING;
+		return raw;
+	}
+
 	public String doCondition(int op,ExpressionString expr1,ExpressionString expr2,boolean doReverseCondition) {
+		expr1 = asStoredText(expr1, expr2);
+		expr2 = asStoredText(expr2, expr1);
 		int l1,l2;
 		if(expr1.props!=null)	l1=expr1.props.getLength();
 		else l1=expr1.length;

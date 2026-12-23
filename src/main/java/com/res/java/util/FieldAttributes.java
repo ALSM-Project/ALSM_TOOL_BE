@@ -331,6 +331,24 @@ public class FieldAttributes {
 					else 
 						len=0;
 				break;
+			case 20: // COMP: two's-complement binary, 2/4/8 bytes by the picture's digits (the Record runtime stores it that way)
+				props.setAdjustedLength(len);
+				if(len>=10&&sym.type==CobolSymbol.INTEGER)
+					sym.type=CobolSymbol.LONG;
+				len = len <= 4 ? 2 : len <= 9 ? 4 : 8;
+				break;
+			case 25: // COMP-5: native binary, 1/2/4/8 bytes by the picture's digits
+				props.setAdjustedLength(len);
+				if(len>=10&&sym.type==CobolSymbol.INTEGER)
+					sym.type=CobolSymbol.LONG;
+				len = len <= 2 ? 1 : len <= 4 ? 2 : len <= 9 ? 4 : 8;
+				break;
+			case 30: // COMP-3: packed decimal, one nibble per digit plus a sign nibble: digits / 2 + 1 bytes
+				props.setAdjustedLength(len);
+				if(len>=10&&sym.type==CobolSymbol.INTEGER)
+					sym.type=CobolSymbol.LONG;
+				len = len / 2 + 1;
+				break;
 			case CobolSymbol.DISPLAY:
 				props.setAdjustedLength(len);
 				// A numeric-edited picture (999999.99, ZZ,ZZ9.99, $9(5).99CR) stores every printed
@@ -339,7 +357,9 @@ public class FieldAttributes {
 				if(printed>0)
 					len=printed;
 				else
-				if(sym.isSigned)
+				// The sign of a signed DISPLAY item is an overpunch on its last digit and takes no byte of
+				// its own; only SIGN IS SEPARATE adds one (S9(10)V99 is 12 bytes, not 13).
+				if(sym.isSigned&&props.isSignSeparate())
 					len++;
 				if(len>=1&&len<=4) {
 				}

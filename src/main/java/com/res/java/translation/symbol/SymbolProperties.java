@@ -621,7 +621,7 @@ public class SymbolProperties implements Cloneable {
 		// with USAGE COMP-3 at group level (01 COMP3-VARIABLES COMP-3.) was not taken for data,
 		// so it was left out of the Model while the Tasklet uses it.
 		short usage=this.getDataUsage();
-		return (this.getType()==SymbolConstants.DATA&&(usage<Constants.POINTER||usage==20||usage==30));
+		return (this.getType()==SymbolConstants.DATA&&(usage<Constants.POINTER||usage==20||usage==25||usage==30));
 	}
 	
 	public boolean isElementData() {
@@ -651,6 +651,14 @@ public class SymbolProperties implements Cloneable {
 	public boolean isFile(){
 		return this.type==SymbolConstants.FILE&&this.getParent().type==SymbolConstants.PROGRAM;
 	}
+
+	/** RECORD VARYING ... DEPENDING ON name of a file: the item that holds each record's length. */
+	private String recordDependingOnName;
+	private SymbolProperties recordDependingOn;
+	public String getRecordDependingOnName() { return recordDependingOnName; }
+	public void setRecordDependingOnName(String name) { this.recordDependingOnName = name; }
+	public SymbolProperties getRecordDependingOn() { return recordDependingOn; }
+	public void setRecordDependingOn(SymbolProperties item) { this.recordDependingOn = item; }
 
 	public boolean isSequentialFile(){
 		return isFile()&&this.getDataUsage()==com.res.java.lib.Constants.SEQUENTIAL;

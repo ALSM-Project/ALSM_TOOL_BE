@@ -116,8 +116,24 @@ public class NameUtil {
 					s=lastSet?"set"+getJavaName2(props2)+"(%0)":"get"+getJavaName2(props2)+"()";
 				} else if(!lastSet) {
 					s="model.get"+getJavaName2(props2)+"().toString()";
+					// GROUP(start:length) reads those characters of the group's text; the early return
+					// used to hand over the whole group.
+					java.util.ArrayList<String> sub=props2.getSubstringWorkSpace();
+					if(sub!=null&&!sub.isEmpty()) {
+						String from=NameUtil.simplify(sub.get(0));
+						String to=sub.size()>1?NameUtil.simplify(sub.get(0)+"+"+sub.get(1)):"-1";
+						s="jp.co.alsm.config.CallSupport.slice("+s+","+from+","+to+")";
+					}
 				} else {
 					s="model.get"+getJavaName2(props2)+"().write(%0)";
+					// MOVE x TO GROUP(start:length) replaces those characters only (it used to overwrite the group).
+					java.util.ArrayList<String> sub=props2.getSubstringWorkSpace();
+					if(sub!=null&&!sub.isEmpty()) {
+						String text="model.get"+getJavaName2(props2)+"().toString()";
+						String from=NameUtil.simplify(sub.get(0));
+						String to=sub.size()>1?NameUtil.simplify(sub.get(0)+"+"+sub.get(1)):"-1";
+						s="model.get"+getJavaName2(props2)+"().write(jp.co.alsm.config.CallSupport.splice("+text+",%0,"+from+","+to+"))";
+					}
 				}
 			}
 			if(NameUtil.appendInstance)
@@ -286,9 +302,13 @@ public class NameUtil {
 						s+=","+NameUtil.simplify(props.getSubstringWorkSpace().get(0)+"+"+props.getSubstringWorkSpace().get(1));
 				s+=")";
 			} else {
-			if(props.getIsFormat())
+			if(props.getIsFormat()) {
 				s=NameUtil.getFormatName2(props,true).replace("%0",s);
-			else
+				// The characters of a signed item are its digits: the sign is not one of them
+				// (SNUM(2:3) of -123456 is 234). The sign overpunched on the last digit is not modelled.
+				if(props.getPictureString()!=null&&props.getPictureString().toUpperCase().startsWith("S"))
+					s="jp.co.alsm.config.CallSupport.unsigned("+s+")";
+			} else
 				s="new String("+s+")";
 			s=s+".substring("+NameUtil.simplify(props.getSubstringWorkSpace().get(0));
 			if(props.getSubstringWorkSpace().size()>1)
@@ -297,7 +317,9 @@ public class NameUtil {
 			}
 		}
 		
-		s=TranslationTable.getInstance().convertType(s, props.getJavaType().type, CobolSymbol.STRING);
+		// ITEM(start:length) is alphanumeric whatever the item is: moving NUM(1:2) to PIC X gives those
+		// two characters, not the number they spell (it used to be parsed back into the item's type).
+		com.res.java.translation.engine.Cobol2Java.getInstance().expressionType=CobolSymbol.STRING;
 		
 		return s;
 		
@@ -306,9 +328,12 @@ public class NameUtil {
 		if(props.getSubstringWorkSpace()==null||props.getSubstringWorkSpace().size()<=0)
 			return s;
 
-		String refMod="new CobolString("+g+")";
+		boolean text=props.getJavaType().type==CobolSymbol.STRING;
+		// A numeric item is edited through its text: its digits are the characters the range replaces.
+		String base=text?g:props.getIsFormat()?NameUtil.getFormatName2(props,true).replace("%0",g):"String.valueOf("+g+")";
+		String refMod="new CobolString("+base+")";
 		
-		refMod=refMod+".refMod(%0,"+NameUtil.simplify(props.getSubstringWorkSpace().get(0));
+		refMod=refMod+".refMod("+(text?"%0":"String.valueOf(%0)")+","+NameUtil.simplify(props.getSubstringWorkSpace().get(0));
 		if(props.getSubstringWorkSpace().size()>1)
 			refMod+=","+NameUtil.simplify(props.getSubstringWorkSpace().get(0)+"+"+
 					props.getSubstringWorkSpace().get(1));

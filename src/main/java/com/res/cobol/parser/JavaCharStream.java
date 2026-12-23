@@ -93,6 +93,11 @@ public class JavaCharStream implements CharStream {
 
 	private String sourceFileName = null;
 
+	// Start of the '# n "file"' marker line being consumed by UpdateLineColumn, or -1. It is a field
+	// (not a local) because reading ahead may call ExpandBuff, which moves the buffer contents: a
+	// stale index would blank out unrelated source text depending on where the buffer boundary falls.
+	private int markPos = -1;
+
 	protected void setTabSize(int i) {
 		tabSize = i;
 	}
@@ -127,6 +132,8 @@ public class JavaCharStream implements CharStream {
 				bufsourcefile = newbufsourcefile;
 				// DaoNH ADD Start: Add new buffer for storing $temporary.file contents.
 
+				if (markPos >= 0)
+					markPos = markPos >= tokenBegin ? markPos - tokenBegin : markPos + (bufsize - tokenBegin);
 				// DaoNH MOD Start: Sync maximum next character index
 				// bufpos += (bufsize - tokenBegin);
 				maxNextCharInd = (bufpos += (bufsize - tokenBegin));
@@ -146,6 +153,8 @@ public class JavaCharStream implements CharStream {
 				bufsourcefile = newbufsourcefile;
 				// DaoNH ADD End: Add new buffer for storing $temporary.file contents.
 
+				if (markPos >= 0)
+					markPos -= tokenBegin;
 				// DaoNH MOD Start: Sync maximum next character index
 				// bufpos -= tokenBegin;
 				maxNextCharInd = (bufpos -= tokenBegin);
@@ -283,7 +292,7 @@ public class JavaCharStream implements CharStream {
 		preprocessorLineStart: while (c == '#') {// Preprocessor line containing line number and file
 
 			boolean isPreProcessorError = false;
-			int prevBufpos = bufpos;
+			markPos = bufpos;
 
 			char c2 = ReadByte();
 
@@ -326,7 +335,7 @@ public class JavaCharStream implements CharStream {
 					lineCalc += 9;
 					break;
 				default:
-					bufpos = prevBufpos;
+					bufpos = markPos;
 					break preprocessorLineStart;
 				}
 				c2 = ReadByte();
@@ -343,7 +352,7 @@ public class JavaCharStream implements CharStream {
 
 			while (c2 != '\r' && c2 != '\n') {
 				if (numQuote > 2) {
-					bufpos = prevBufpos;
+					bufpos = markPos;
 					break preprocessorLineStart;
 				}
 				switch (c2) {
@@ -365,18 +374,18 @@ public class JavaCharStream implements CharStream {
 			Matcher matcher = fileNamePattern.matcher(fileName.toString());
 			isPreProcessorError = !(matcher.matches());
 			if (isPreProcessorError || numQuote > 2) {
-				bufpos = prevBufpos;
+				bufpos = markPos;
 				break preprocessorLineStart;
 			}
 
 			while (c2 == '\r' || c2 == '\n')
 				c2 = ReadByte();
-			if (bufpos >= prevBufpos) {
-				for (int pos = prevBufpos; bufpos > pos; ++pos) {
+			if (bufpos >= markPos) {
+				for (int pos = markPos; bufpos > pos; ++pos) {
 					deleteFromBuffer(pos);
 				}
 			} else {
-				for (int pos = prevBufpos; bufsize > pos; ++pos) {
+				for (int pos = markPos; bufsize > pos; ++pos) {
 					deleteFromBuffer(pos);
 				}
 				for (int pos = 0; bufpos > pos; ++pos) {
@@ -385,6 +394,7 @@ public class JavaCharStream implements CharStream {
 
 			}
 
+			markPos = -1;
 			c = buffer[bufpos];
 			line = lineCalc - 1;
 			prevCharIsCR = false;
@@ -394,6 +404,7 @@ public class JavaCharStream implements CharStream {
 
 		}
 
+		markPos = -1;
 		switch (c) {
 		case '\r':
 			prevCharIsCR = true;

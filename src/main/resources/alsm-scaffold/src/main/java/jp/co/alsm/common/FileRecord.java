@@ -28,6 +28,40 @@ public class FileRecord {
 	private int mode = -1;
 	/** Records are lines: each write ends with CRLF, a read stops at the end of the line. */
 	private boolean isCRLF = true;
+	/**
+	 * An ORGANIZATION SEQUENTIAL file whose size is a whole number of records is read as plain fixed-length records:
+	 * a packed or binary field may hold the bytes 0x0A or 0x0D, which are not the end of a line there.
+	 */
+	private boolean fixedRecords = false;
+	/**
+	 * RECORD VARYING ... DEPENDING ON in a record-sequential file: every record is stored behind a 4-byte header,
+	 * the record length as 2 big-endian bytes and 2 zero bytes (GnuCOBOL's layout), and a read returns that many bytes.
+	 */
+	private boolean variableRecords = false;
+	/**
+	 * An INDEXED file is kept in primary-key order (the unloaded KSDS a sequential READ walks). Records are appended as
+	 * they are written and put in key order when the file is closed.
+	 */
+	private int keyOffset = 0;
+	private int keyLength = 0;
+	private boolean keyedWrites = false;
+
+	public FileRecord withKey(int offset, int length) {
+		this.keyOffset = offset;
+		this.keyLength = length;
+		return this;
+	}
+	/** Length of the record the last READ returned (what DEPENDING ON receives). */
+	private int lastRecordLength = 0;
+
+	public FileRecord withVariableRecords() {
+		this.variableRecords = true;
+		return this;
+	}
+
+	public int getLastRecordLength() {
+		return lastRecordLength;
+	}
 	/** DD name of the file (SELECT ... ASSIGN TO name), used to find and to report its path. */
 	private String ddName = null;
 	private boolean isEOF = false;
@@ -146,6 +180,7 @@ public class FileRecord {
 		if (accessMode == SEQUENTIAL_ACCESS) {
 			// Buffered with mark/reset, so a record can stop at the end of its line.
 			this.in = new java.io.BufferedInputStream(new FileInputStream(file));
+			fixedRecords = !isCRLF && maxRecLen > 0 && file.length() > 0 && file.length() % maxRecLen == 0;
 		} else {
 			this.io = new RandomAccessFile(file, "r");
 		}
@@ -181,6 +216,58 @@ public class FileRecord {
 		closeI();
 		closeO();
 		closeIO();
+		if (keyedWrites) {
+			keyedWrites = false;
+			sortByKey();
+		}
+	}
+
+	/** Puts the records of a keyed file in ascending key order (stable), as an indexed file returns them. */
+	private void sortByKey() throws IOException {
+		if (keyLength <= 0 || maxRecLen <= 0)
+			return;
+		File file = new File(resolveAssignName());
+		byte[] all = java.nio.file.Files.readAllBytes(file.toPath());
+		java.util.List<byte[]> records = new java.util.ArrayList<byte[]>();
+		int from = 0;
+		for (int i = 0; i <= all.length; i++) {
+			if (i == all.length || all[i] == '\n') {
+				int to = (i > from && all[i - 1] == '\r') ? i - 1 : i;
+				if (i < all.length || to > from) {
+					byte[] rec = new byte[maxRecLen];
+					java.util.Arrays.fill(rec, (byte) ' ');
+					System.arraycopy(all, from, rec, 0, Math.min(to - from, maxRecLen));
+					records.add(rec);
+				}
+				from = i + 1;
+			}
+		}
+		final int off = keyOffset, len = Math.min(keyLength, maxRecLen - keyOffset);
+		java.util.Comparator<byte[]> byKey = new java.util.Comparator<byte[]>() {
+			public int compare(byte[] a, byte[] b) {
+				for (int k = 0; k < len; k++) {
+					int d = (a[off + k] & 0xff) - (b[off + k] & 0xff);
+					if (d != 0)
+						return d;
+				}
+				return 0;
+			}
+		};
+		boolean sorted = true;
+		for (int r = 1; r < records.size() && sorted; r++)
+			sorted = byKey.compare(records.get(r - 1), records.get(r)) <= 0;
+		if (sorted)
+			return;
+		java.util.Collections.sort(records, byKey);
+		try (OutputStream sortedOut = new java.io.BufferedOutputStream(new FileOutputStream(file))) {
+			for (byte[] rec : records) {
+				sortedOut.write(rec);
+				if (isCRLF) {
+					sortedOut.write(13);
+					sortedOut.write(10);
+				}
+			}
+		}
 	}
 
 	private void closeIO() throws IOException {
@@ -346,6 +433,20 @@ public class FileRecord {
 
 	/** Reads the next record as text; at end of file this ends with an EOFException (status 10). */
 	public String readRecord() throws IOException {
+		try {
+			return readRecordUnchecked();
+		} catch (EOFException | InvalidKeyException e) {
+			throw e;
+		} catch (IOException e) {
+			// An I/O failure that no specific status explains is FILE STATUS 30 (permanent error).
+			if (fileStatus == 0) {
+				fileStatus = 30;
+			}
+			throw e;
+		}
+	}
+
+	private String readRecordUnchecked() throws IOException {
 		if (pendingStartRecord != null) {
 			String record = pendingStartRecord;
 			pendingStartRecord = null;
@@ -421,6 +522,43 @@ public class FileRecord {
 		}
 		java.io.ByteArrayOutputStream record = new java.io.ByteArrayOutputStream();
 		int c;
+		if (variableRecords) {
+			byte[] header = new byte[4];
+			int have = 0;
+			while (have < 4) {
+				int n = in.read(header, have, 4 - have);
+				if (n < 0)
+					break;
+				have += n;
+			}
+			if (have < 4) {
+				setEOF();
+			}
+			int length = Math.min(((header[0] & 0xff) << 8) | (header[1] & 0xff), maxRecLen);
+			byte[] data = new byte[length];
+			int got = 0;
+			while (got < length) {
+				int n = in.read(data, got, length - got);
+				if (n < 0)
+					break;
+				got += n;
+			}
+			lastRecordLength = length;
+			isLastOpRead = true;
+			return Record.text(data, 0, data.length);
+		}
+		if (fixedRecords) {
+			byte[] whole = new byte[maxRecLen];
+			int got = 0;
+			while (got < maxRecLen) {
+				int n = in.read(whole, got, maxRecLen - got);
+				if (n < 0)
+					break;
+				got += n;
+			}
+			isLastOpRead = true;
+			return Record.text(whole, 0, whole.length);
+		}
 		while (record.size() < maxRecLen && (c = in.read()) >= 0) {
 			if (c == '\n')
 				break;
@@ -453,11 +591,24 @@ public class FileRecord {
 
 	public void write(String value, int length) throws IOException {
 		byte[] datas = new byte[length];
+		// A record shorter than the file's record is padded with spaces; a NUL that came with the value stays.
+		java.util.Arrays.fill(datas, (byte) ' ');
 		byte[] source = Record.bytes(value);
 		System.arraycopy(source, 0, datas, 0, Math.min(source.length, length));
-		for (int i = 0; i < datas.length; i++) {
-			if (datas[i] == 0x00) {
-				datas[i] = 0x20;
+		if (variableRecords) {
+			byte[] framed = new byte[4 + length];
+			framed[0] = (byte) (length >> 8);
+			framed[1] = (byte) length;
+			System.arraycopy(datas, 0, framed, 4, length);
+			write(framed);
+			return;
+		}
+		// A text file has no NUL bytes; a record-sequential file keeps its binary fields as they are.
+		if (isCRLF) {
+			for (int i = 0; i < datas.length; i++) {
+				if (datas[i] == 0x00) {
+					datas[i] = 0x20;
+				}
 			}
 		}
 		write(datas);
@@ -469,6 +620,8 @@ public class FileRecord {
 
 	private void write(byte[] b, int offset, int len) throws IOException {
 		clearStatus();
+		if (keyLength > 0)
+			keyedWrites = true;
 		if (mode == OPENED_IO) {
 			if (io == null) {
 				setWriteUnopened();
