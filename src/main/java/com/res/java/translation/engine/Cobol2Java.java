@@ -5200,6 +5200,11 @@ public class Cobol2Java extends DepthFirstVisitor {
 		if (eibcalenSym != null) {
 			classLst.add(NameUtil.getJavaName(eibcalenSym, true).replace("%0", "jp.co.alsm.cics.CicsRuntime.current().getEibcalen()") + ";");
 		}
+		// The bytes the caller passed (RETURN COMMAREA, LINK, XCTL) are what the program sees as DFHCOMMAREA.
+		SymbolProperties dfhcommareaSym = SymbolTable.getScope().lookup("DFHCOMMAREA", SymbolConstants.DATA);
+		if (dfhcommareaSym != null && eibcalenSym != null) {
+			classLst.add(NameUtil.getJavaName(dfhcommareaSym, true).replace("%0", "jp.co.alsm.cics.CicsRuntime.current().getIncomingCommarea()") + ";");
+		}
 		SymbolProperties eibtrnidSym = SymbolTable.getScope().lookup("EIBTRNID", SymbolConstants.DATA);
 		if (eibtrnidSym != null) {
 			classLst.add(NameUtil.getJavaName(eibtrnidSym, true).replace("%0", "jp.co.alsm.cics.CicsRuntime.current().getEibtrnid()") + ";");
