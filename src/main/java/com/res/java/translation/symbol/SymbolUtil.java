@@ -129,6 +129,79 @@ public class SymbolUtil {
 	}
 	private static final String[] PLAIN_TYPES = { "String", "int", "long", "double", "BigDecimal" };
 
+	/** Plain (non-Record) numeric items by field name, so their setters can honour the PICTURE. */
+	private final java.util.Map<String, SymbolProperties> plainFields = new java.util.HashMap<String, SymbolProperties>();
+
+	private static final java.util.regex.Pattern SIMPLE_ALPHANUMERIC_PICTURE =
+			java.util.regex.Pattern.compile("^[XA](\\(\\d+\\))?([XA](\\(\\d+\\))?)*$");
+	private static final java.util.regex.Pattern SIMPLE_NUMERIC_PICTURE =
+			java.util.regex.Pattern.compile("^S?(9(\\(\\d+\\))?)+(V(9(\\(\\d+\\))?)*)?$");
+
+	/**
+	 * A MOVE or COMPUTE into a PIC 9(3) or S9(3)V99 item keeps only what the picture holds: the decimals are
+	 * cut, the high-order digits dropped and an unsigned item loses its sign. A plain Java field would keep
+	 * the whole value, so the setters of plain numeric items apply the picture. Returns the Java expression
+	 * for storing {@code expr} into the field, or {@code expr} unchanged when the picture is not a plain one.
+	 */
+	/**
+	 * DISPLAY of a plain numeric item prints it the way GnuCOBOL does (zero-padded to the picture, decimal point,
+	 * leading sign when signed) instead of as the Java number. Anything else (text, edited pictures) is unchanged.
+	 */
+	/** A picture with editing symbols (Z * + - $ , . B / 0 CR DB) and no X or A: a numeric-edited item. */
+	public static boolean isNumericEditedPicture(String upperPicture) {
+		String p = upperPicture.replaceAll("\\([0-9]+\\)", "");
+		if (p.indexOf('X') >= 0 || p.indexOf('A') >= 0 || p.indexOf('N') >= 0)
+			return false;
+		return p.matches(".*([Z*+\\-$,.B/0]|CR|DB).*");
+	}
+
+	public static String displayExpression(SymbolProperties item, String expr) {
+		if (item == null || item.getPictureString() == null || item.getJavaType() == null)
+			return expr;
+		String picture = item.getPictureString().toUpperCase().replace(" ", "");
+		if (isNumericEditedPicture(picture) && item.getJavaType().type < CobolSymbol.STRING)
+			// A numeric-edited item holds a number in the Model but DISPLAYs as its edited text (ZZ,ZZ9.99 ...).
+			return "jp.co.alsm.helper.NumericEdit.format(\"" + picture + "\", jp.co.alsm.config.CallSupport.asBigDecimal(" + expr + "))";
+		if (!SIMPLE_NUMERIC_PICTURE.matcher(picture).matches())
+			return expr;
+		int intDigits = item.getJavaType().maxIntLength;
+		int scale = item.getJavaType().maxFractionLength;
+		if (intDigits + scale <= 0)
+			return expr;
+		if (item.getDataUsage() == 25 && item.getLength() > 0)
+			// COMP-5 prints its binary value: the sign and as many digits as the field's bytes can hold.
+			return "jp.co.alsm.config.CallSupport.displayNative(" + expr + ", " + scale + ", " + item.getLength() + ", "
+					+ item.isSigned() + ")";
+		return "jp.co.alsm.config.CallSupport.display(" + expr + ", " + intDigits + ", " + scale + ", " + item.isSigned() + ")";
+	}
+
+	private String fitToPicture(String name, String type, String expr) {
+		SymbolProperties item = plainFields.get(name);
+		if (item == null || item.getPictureString() == null || item.getJavaType() == null)
+			return expr;
+		if (item.getDataUsage() == 25)
+			return expr; // COMP-5 keeps what its bytes hold, not just the picture's digits
+		String picture = item.getPictureString().toUpperCase().replace(" ", "");
+		if (type.equals("String") && !item.isJustifiedRight() && SIMPLE_ALPHANUMERIC_PICTURE.matcher(picture).matches()
+				&& item.getLength() > 0 && item.getLength() <= 32768)
+			// A MOVE to PIC X(n) keeps exactly n characters: shorter text is padded with spaces, longer is cut.
+			return "jp.co.alsm.config.CallSupport.alnum(" + expr + ", " + item.getLength() + ")";
+		if (!SIMPLE_NUMERIC_PICTURE.matcher(picture).matches())
+			return expr;
+		int intDigits = item.getJavaType().maxIntLength;
+		int scale = item.getJavaType().maxFractionLength;
+		if (intDigits + scale <= 0)
+			return expr;
+		String fitted = "jp.co.alsm.config.CallSupport.fit(jp.co.alsm.config.CallSupport.asBigDecimal(" + expr + "), "
+				+ intDigits + ", " + scale + ", " + item.isSigned() + ", this." + name + ")";
+		switch (type) {
+		case "BigDecimal": return fitted;
+		case "int": return fitted + ".intValue()";
+		case "long": return fitted + ".longValue()";
+		default: return expr;
+		}
+	}
+
 	/**
 	 * A 77 item, an elementary 01 item or an index is a plain field (int, String, ...) whose
 	 * Lombok setter takes only its own type, while a MOVE assigns it whatever the sender is: a
@@ -157,14 +230,14 @@ public class SymbolUtil {
 				continue;
 			ClassFile.println("");
 			ClassFile.println("public void " + setter + "(" + type + " value) {");
-			ClassFile.println("	this." + name + " = value;");
+			ClassFile.println("	this." + name + " = " + fitToPicture(name, type, "value") + ";");
 			ClassFile.println("}");
 			if (type.equals("String")) {
 				// ACCEPT into a PIC X item reads a char. Without this overload Java widens it to int
 				// and the field receives "68" for 'D'.
 				ClassFile.println("");
 				ClassFile.println("public void " + setter + "(char value) {");
-				ClassFile.println("	this." + name + " = String.valueOf(value);");
+				ClassFile.println("	this." + name + " = " + fitToPicture(name, type, "String.valueOf(value)") + ";");
 				ClassFile.println("}");
 			}
 			for (String other : PLAIN_TYPES) {
@@ -172,7 +245,7 @@ public class SymbolUtil {
 					continue;
 				ClassFile.println("");
 				ClassFile.println("public void " + setter + "(" + other + " value) {");
-				ClassFile.println("	this." + name + " = " + plainConversion(type, "value") + ";");
+				ClassFile.println("	this." + name + " = " + fitToPicture(name, type, plainConversion(type, "value")) + ";");
 				ClassFile.println("}");
 			}
 		}
@@ -192,6 +265,7 @@ public class SymbolUtil {
 	}
 
 	public void Reset() {
+		plainFields.clear();
 		headerLst = new ArrayList<String>();
 		classLst = new ArrayList<String>();
 		varLst = new ArrayList<String>();
@@ -982,15 +1056,28 @@ public class SymbolUtil {
 				//Write for constructor
 				int idx2, idx1 =0;
 				idx2=props.getLength();
+				// The item is a Record created below, which sets the VALUE once it exists: the plain-field
+				// initialiser queued earlier would run on a Record that is still null.
+				String early = valueOrDefault(props);
+				while (!early.isEmpty() && constructorsLst.remove(early)) { }
 				constructorsLst1 = printConstructor1(props, constructorsLst1, idx1, idx2);
+				if (props.getLevelNumber() == 1 && props.getRedefinedBy() != null) {
+					for (SymbolProperties by : props.getRedefinedBy()) {
+						if (sharesRedefinedRecord(by)) {
+							constructorsLst1.add(by.getJavaName1() + " = new " + by.getJavaName2() + "(record" + props.getJavaName2() + ");");
+						}
+					}
+				}
 				//Write for method get set
 				setgetLst=printSetGetVar(props,setgetLst);
 			} else {
 				varLst.add("tab()");
 				varLst.add("private " + getJavaType1(props) + " " + name1 + ";");			
 				varLst.add("backTab()");
-				if (!getValue(props).equals(""))
-					constructorsLst1.add(getValue(props));
+				plainFields.put(props.getJavaName1(), props);
+				String initial = valueOrDefault(props);
+				if (!initial.equals(""))
+					constructorsLst1.add(initial);
 
 			}
 			
@@ -1813,11 +1900,69 @@ public class SymbolUtil {
 	 * then, so WS-PGM PIC X(8) VALUE 'ADDONE' started out null. Duplicates are dropped on output.
 	 */
 	private void initialValue(SymbolProperties item) {
-		if (getOptionFormat(item).contains("COMP"))
-			return;
-		String value = getValue(item);
+		plainFields.put(item.getJavaName1(), item);
+		// Only 77 and elementary 01 items come here and they are plain fields, so a COMP or COMP-3 item
+		// needs its VALUE set like any other (it used to be skipped, leaving the field null).
+		String value = valueOrDefault(item);
 		if (!value.isEmpty())
 			constructorsLst.add(value);
+	}
+
+	/**
+	 * The item's VALUE or, without one, COBOL's starting storage: spaces for alphanumeric and zero for numeric. A null
+	 * here made the first reference or MOVE (MOVE X TO VBR-REC(1:LEN)) fail.
+	 */
+	private String valueOrDefault(SymbolProperties item) {
+		String value = getValue(item);
+		if (!value.isEmpty())
+			return value;
+		String type = getJavaType1(item);
+		if ("String".equals(type) && item.getLength() > 0 && item.getLength() <= 32768)
+			return "set" + item.getJavaName2() + "(\"" + " ".repeat(item.getLength()) + "\");";
+		if ("BigDecimal".equals(type))
+			return "set" + item.getJavaName2() + "(java.math.BigDecimal.ZERO);";
+		return "";
+	}
+
+	/**
+	 * An elementary 01 item that REDEFINES a 01 group (01 WS-REISSUE-DATE PIC X(10) REDEFINES WS-ACCT-REISSUE-DATE) is
+	 * the same bytes as the group. It used to become a separate String that a MOVE filled while the group stayed
+	 * empty. Here it gets no field of its own: the getter and the setters read and write the group's buffer.
+	 */
+	private boolean aliasOfRedefinedGroup(SymbolProperties item) {
+		SymbolProperties group = item.getRedefines();
+		if (group == null && item.getRedefinedBy() != null && (item.getValues() == null || item.getValues().isEmpty())) {
+			// The other way round: 01 DB2-FORMAT-TS PIC X(26). 01 FILLER REDEFINES DB2-FORMAT-TS (a group of
+			// pieces). The text item is the group's bytes, so MOVE to a piece shows in the text.
+			for (SymbolProperties by : item.getRedefinedBy())
+				if (by.getLevelNumber() == 1 && by.getPictureString() == null && !by.getJavaName1().isEmpty()) {
+					group = by;
+					break;
+				}
+		}
+		if (group == null || group.getPictureString() != null || item.getLevelNumber() != 1
+				|| item.getJavaType() == null || item.getJavaType().type != CobolSymbol.STRING || item.getLength() <= 0)
+			return false;
+		String name = item.getJavaName2();
+		String view = "new jp.co.alsm.common.Record(" + group.getJavaName1() + ".getDatas())";
+		int length = item.getLength();
+		setgetLst.add("");
+		setgetLst.add("public String get" + name + "() {");
+		setgetLst.add("	String all = " + view + ".toString();");
+		setgetLst.add("	return all.length() > " + length + " ? all.substring(0, " + length + ") : all;");
+		setgetLst.add("}");
+		setgetLst.add("");
+		setgetLst.add("public void set" + name + "(String value) {");
+		setgetLst.add("	byte[] datas = " + group.getJavaName1() + ".getDatas();");
+		setgetLst.add("	" + view + ".set(value == null ? \"\" : value, 0, Math.min(" + length + ", datas.length));");
+		setgetLst.add("}");
+		for (String type : new String[] { "char", "int", "long" }) {
+			setgetLst.add("");
+			setgetLst.add("public void set" + name + "(" + type + " value) {");
+			setgetLst.add("	set" + name + "(String.valueOf(value));");
+			setgetLst.add("}");
+		}
+		return true;
 	}
 
 	/** The first WORKING-STORAGE item after a walk over an FD's records, or null. */
@@ -1884,14 +2029,18 @@ public class SymbolUtil {
 					// Truong hop bien Level 1 la bien duoc gan kieu
 					if (tmpSymProp.getPictureString() != null) {
 						if (tmpSymProp.getLevelNumber() == 1 || tmpSymProp.getLevelNumber() == 77) { // 77 items and INDEXED BY names were left out of programs with COPY members
-							varLst.add("private " + getJavaType1(tmpSymProp) + " " + tmpSymProp.getJavaName1() + ";");
-							initialValue(tmpSymProp);
+							if (!aliasOfRedefinedGroup(tmpSymProp)) {
+								varLst.add("private " + getJavaType1(tmpSymProp) + " " + tmpSymProp.getJavaName1() + ";");
+								initialValue(tmpSymProp);
+							}
 						}
 					} else {
 						// Truong hop la bien level1 va la bien groups
 						if (tmpSymProp.getLevelNumber() == 1) {
 							varLst.add("private " + tmpSymProp.getJavaName2() + " " + tmpSymProp.getJavaName1() + ";");
-							constructorsLst.add(tmpSymProp.getJavaName1() + " = new " + tmpSymProp.getJavaName2() + "();");
+							// A group on a COMP item's bytes is built from that item's Record (see printCobolByteAccessors).
+							if (!sharesRedefinedRecord(tmpSymProp))
+								constructorsLst.add(tmpSymProp.getJavaName1() + " = new " + tmpSymProp.getJavaName2() + "();");
 						}
 						printInnerClass(tmpSymProp);
 						// tmpSymProp = tmpSymProp.getSibling();
@@ -1901,12 +2050,15 @@ public class SymbolUtil {
 			} else {
 				// Truong hop bien Level 1 la bien duoc gan kieu
 				if (tmpSymProp.getPictureString() != null) {
-					varLst.add("private " + getJavaType1(tmpSymProp) + " " + tmpSymProp.getJavaName1() + ";");
-					initialValue(tmpSymProp);
+					if (!aliasOfRedefinedGroup(tmpSymProp)) {
+						varLst.add("private " + getJavaType1(tmpSymProp) + " " + tmpSymProp.getJavaName1() + ";");
+						initialValue(tmpSymProp);
+					}
 				} else {
 					// Truong hop la bien level1 va la bien groups
 					varLst.add("private " + tmpSymProp.getJavaName2() + " " + tmpSymProp.getJavaName1() + ";");
-					constructorsLst.add(tmpSymProp.getJavaName1() + " = new " + tmpSymProp.getJavaName2() + "();");
+					if (!sharesRedefinedRecord(tmpSymProp))
+						constructorsLst.add(tmpSymProp.getJavaName1() + " = new " + tmpSymProp.getJavaName2() + "();");
 					printInnerClass(tmpSymProp);
 					// tmpSymProp = tmpSymProp.getSibling();
 				}
@@ -1956,6 +2108,19 @@ public class SymbolUtil {
 	int idx =0;
 	int idx1;
 	int idx2;
+	/**
+	 * A 01 group that REDEFINES an elementary COMP item (01 TWO-BYTES-ALPHA REDEFINES TWO-BYTES-BINARY) is a second
+	 * view of the same bytes. It used to get a Record of its own, so a MOVE to TWO-BYTES-RIGHT never reached
+	 * TWO-BYTES-BINARY. Such a group takes the item's Record when the Model is built.
+	 */
+	private boolean sharesRedefinedRecord(SymbolProperties group) {
+		SymbolProperties base = group.getRedefines();
+		return base != null && group.getLevelNumber() == 1 && base.getLevelNumber() == 1
+				&& group.getPictureString() == null && group.getChildren() != null && !group.getChildren().isEmpty()
+				&& base.getPictureString() != null && !base.isGroupData() && getOptionFormat(base).contains("COMP")
+				&& group.getLength() > 0 && group.getLength() <= base.getLength();
+	}
+
 	private void printInnerClass(SymbolProperties props) {	
 		/* Xu ly cho level1
 		 * Tuong uong 1 bien level 1 se create 
@@ -1977,8 +2142,14 @@ public class SymbolUtil {
 		childSP = props.getChildren();
 		if (childSP != null && !childSP.isEmpty()) {
 			ResetVar();
-			recordContr.add("public " +props.getJavaName2() +"() {");
-			recordContr.add("tab()");
+			if (sharesRedefinedRecord(props)) {
+				recordContr.add("public " +props.getJavaName2() +"(Record shared__) {");
+				recordContr.add("tab()");
+				recordContr.add("record = shared__;");
+			} else {
+				recordContr.add("public " +props.getJavaName2() +"() {");
+				recordContr.add("tab()");
+			}
 			for (SymbolProperties child : childSP) {
 				// A condition-name under an item of the group is a getter on the Tasklet, not a field.
 				if (child.getLevelNumber() == 88) {
@@ -2052,7 +2223,12 @@ public class SymbolUtil {
 			// The buffer holds the whole group: its declared length, or the end of its last child
 			// when OCCURS items push the layout past that. "Length" was never declared anywhere.
 			int recordLength = Math.max(Math.max(props.getAdjustedLength(), props.getLength()), idx2);
-			recordLst.add("private Record record = new Record(Record.spaces(" + recordLength + "));");
+			if (sharesRedefinedRecord(props)) {
+				recordLst.add("private Record record;");
+				recordLst.add("public " + props.getJavaName2() + "() { this(new Record(Record.spaces(" + recordLength + "))); }");
+			} else {
+				recordLst.add("private Record record = new Record(Record.spaces(" + recordLength + "));");
+			}
 			/* 20280831 Add S */
 			recordLst.add("public byte[] getDatas() {");
 			recordLst.add("tab()");
@@ -2187,6 +2363,9 @@ public class SymbolUtil {
 						idx22 = idx11 + child.getLength();
 					}
 					/* Update 20210831 E */
+					// A FILLER inside a nested group (05 DATE. 10 FILLER PIC X VALUE '-'.) keeps its VALUE too.
+					String fillerInit = fillerInitialiser(child, idx11, idx22);
+					if (!fillerInit.isEmpty()) recordContr.add(fillerInit);
 				}
 			/* 20210831 Add S */
 			} else {
@@ -2377,6 +2556,7 @@ public class SymbolUtil {
 		String parent = table;
 		String format = child.getPictureString() == null ? "X" : child.getPictureString();
 		String option = child.getDataUsage() == 20 ? ".withOption(\"COMP\")"
+				: child.getDataUsage() == 25 ? ".withOption(\"COMP-5\")"
 				: child.getDataUsage() == 30 ? ".withOption(\"COMP-3\")" : "";
 		String cell = parent + ".subSequence(" + offset + ", " + offset + " + " + length + ").withFormat(\""
 				+ format + "\")" + option;
@@ -2474,6 +2654,13 @@ public class SymbolUtil {
 			out.add("public "+type+" get"+javaName2+"() {");
 			out.add("tab()");
 			out.add("return "+result+";");
+			out.add("backTab()");
+			out.add("}");
+			// The digits as stored: after a MOVE of letters, IS NUMERIC must see the letters, not the number 0.
+			out.add("");
+			out.add("public String get"+javaName2+"Raw() {");
+			out.add("tab()");
+			out.add("return "+rec+".toString();");
 			out.add("backTab()");
 			out.add("}");
 			for(String t : new String[]{"int","long","BigDecimal","String"}) {
@@ -2600,14 +2787,27 @@ public class SymbolUtil {
 		return strRet;
 	}
 	/** Statement that writes a FILLER's quoted VALUE into the group's record, or "" when it has none. */
+	private static String repeatTo(String unit, int length) {
+		StringBuilder out = new StringBuilder(length);
+		while (out.length() < length)
+			out.append(unit);
+		return out.substring(0, length);
+	}
+
 	private String fillerInitialiser(SymbolProperties child, int start, int end) {
 		ArrayList<SymbolProperties.CoupleValue> values = child.getValues();
+		if ((values == null || values.isEmpty()) && startsAtZero(child) && getOptionFormat(child).isEmpty()
+				&& end > start && !child.isAParentInOccurs())
+			// An unnamed numeric item (FILLER PIC 9(9)V99) is zero as well.
+			return "record.set(\"" + "0".repeat(end - start) + "\", " + start + ", " + end + ");";
 		if (values == null || values.isEmpty()) return "";
 		String literal = values.get(0).value1.toString();
 		if (literal.length() < 2 || !(literal.startsWith("\"") && literal.endsWith("\"")
 				|| literal.startsWith("'") && literal.endsWith("'")))
 			return "";
 		literal = literal.substring(1, literal.length() - 1);
+		if (values.get(0).value1.isAll && !literal.isEmpty() && end > start)
+			literal = repeatTo(literal, end - start); // VALUE ALL '-' fills the whole item
 		return "record.set(\"" + literal.replace("\\", "\\\\").replace("\"", "\\\"") + "\", " + start + ", " + end + ");";
 	}
 
@@ -2627,6 +2827,8 @@ public class SymbolUtil {
 			if (strValues.length() >= 2 && (strValues.startsWith("\"") && strValues.endsWith("\"")
 					|| strValues.startsWith("'") && strValues.endsWith("'")))
 				strValues = strValues.substring(1, strValues.length() - 1);
+			if (arrayValues.get(0).value1.isAll && !isNumericJavaType(getJavaType1(child)) && !strValues.isEmpty() && child.getLength() > 0)
+				strValues = repeatTo(strValues, child.getLength()); // VALUE ALL '.' fills the whole item
 			boolean isOctalRisk = (strValues.startsWith("0") && strValues.length() > 1 && !strValues.startsWith("0."));
 			if (isNumericJavaType(getJavaType1(child)) && isNumeric(strValues) && !isOctalRisk)
 				strRet = "set" + child.getJavaName2() + "(" + strValues + ");";
@@ -2650,13 +2852,30 @@ public class SymbolUtil {
 	private ArrayList<String> printConstructor(SymbolProperties child, ArrayList<String> arrayLst, int idx1,int idx2){
 		arrayLst.add(child.getJavaName1() + " = record.subSequence(" +
 	              idx1 + "," + idx2 + ")"+getVarFormat(child)+getOptionFormat(child)+";");
-	if (!getValue(child).equals(""))
+	if (!getValue(child).equals("") && child.isOccurs() && !child.isAParentInOccurs() && child.getMaxOccursInt() > 0) {
+		// VALUE on an OCCURS item gives every occurrence that value; its setters take the index first.
+		String value = getValue(child);
+		int open = value.indexOf('(');
+		arrayLst.add("for (int occ__ = 0; occ__ < " + child.getMaxOccursInt() + "; occ__++) "
+				+ value.substring(0, open + 1) + "occ__, " + value.substring(open + 1));
+	} else if (!getValue(child).equals(""))
 		arrayLst.add(getValue(child));
+	else if (startsAtZero(child))
+		arrayLst.add(child.getJavaName1() + ".set(0, " + child.getJavaName1() + ".getOffset(), " + child.getJavaName1() + ".getEnd());");
 		return arrayLst;
+	}
+
+	/**
+	 * A numeric item of a group without a VALUE starts as zero (GnuCOBOL initialises numeric storage to zero, text to
+	 * spaces); the group's buffer starts as spaces, so such an item would otherwise hold blanks.
+	 */
+	private boolean startsAtZero(SymbolProperties child) {
+		if (child.getPictureString() == null || child.isOccurs() || child.isAParentInOccurs())
+			return false;
+		return SIMPLE_NUMERIC_PICTURE.matcher(child.getPictureString().toUpperCase().replace(" ", "")).matches();
 	}
 	private ArrayList<String> printConstructor1(SymbolProperties child, ArrayList<String> arrayLst, int idx1,int idx2){
 		arrayLst.add("record" + child.getJavaName2() + " =  new Record(new byte[" + (idx2)  + "]);");
-		idx2--;
 		arrayLst.add(child.getJavaName1() + " = record" + child.getJavaName2() + ".subSequence(" +
 	              idx1 + "," + idx2 + ")"+getVarFormat(child)+getOptionFormat(child)+";");
 	if (!getValue(child).equals(""))
@@ -2792,6 +3011,9 @@ public class SymbolUtil {
 		switch (child.getDataUsage()) {
 			case 20:
 				strRet=".withOption(\"COMP\")";
+				break;
+			case 25:
+				strRet=".withOption(\"COMP-5\")";
 				break;
 			case 30:
 				strRet=".withOption(\"COMP-3\")";

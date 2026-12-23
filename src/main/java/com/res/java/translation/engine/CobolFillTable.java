@@ -109,6 +109,13 @@ public class CobolFillTable extends DepthFirstVisitor {
 					setRef(((SymbolProperties)file.getOtherData2()));
 				}
 			}
+			if(file.getRecordDependingOnName()!=null) {
+				SymbolProperties lengthItem=(SymbolProperties)SymbolTable.getScope().lookup(file.getRecordDependingOnName(),SymbolConstants.DATA);
+				if(lengthItem!=null) {
+					file.setRecordDependingOn(lengthItem);
+					setRef(lengthItem);
+				}
+			}
 			if(file.getOtherData()!=null&&file.getOtherData().size()>0) {
 				ArrayList<Object> a = new ArrayList<Object>();
 				for(Object o:file.getOtherData()) {
@@ -162,6 +169,8 @@ public class CobolFillTable extends DepthFirstVisitor {
 	private void createSystemSymbols() {
 		
 		props=createIndexSymbol("RETURN-CODE", SymbolTable.getScope().getCurrentProgram(), true);
+		// GnuCOBOL: a signed 9-digit number, shown as +000000004.
+		props.setPictureString("S9(9)");props.setDataUsage((short)CobolSymbol.DISPLAY);
 		props.setFromRESLibrary(true);
 		adjustSetJavaName(props);
 		
@@ -536,7 +545,7 @@ public class CobolFillTable extends DepthFirstVisitor {
 			case 7: 
 			case 8: lit=String.valueOf(Integer.MIN_VALUE);;break;
 			case 9: 
-			case 10: lit="\"\\\"\"";break;
+			case 10: lit="'\"'";break; // a COBOL literal holding one double quote, like any other VALUE
 			case 11: 
 			case 12:
 			default:
@@ -665,7 +674,14 @@ public class CobolFillTable extends DepthFirstVisitor {
 			}
 			break;	
 		case 1:
-			//TODO VARYING DEPENDING ON
+			// RECORD VARYING [IN SIZE] [FROM n TO m] DEPENDING ON name: each WRITE stores that many bytes.
+			NodeSequence varying=(NodeSequence)n.nodeChoice.choice;
+			NodeOptional dependingOn=(NodeOptional)varying.elementAt(5);
+			if(dependingOn.present()) {
+				QualifiedDataName name=(QualifiedDataName)((NodeSequence)dependingOn.node).elementAt(2);
+				name.nodeSequence.elementAt(0).accept(this);
+				props.setRecordDependingOnName(lastTokenString);
+			}
 		}
 	}
 
@@ -798,7 +814,7 @@ public class CobolFillTable extends DepthFirstVisitor {
 		if(!usageGiven&&parent!=null&&pictureString!=null&&pictureString.toUpperCase().indexOf('9')>=0
 				&&pictureString.toUpperCase().indexOf('X')<0&&pictureString.toUpperCase().indexOf('A')<0) {
 			int inherited=parent.getDataUsage();
-			if(inherited==20||inherited==30||inherited==CobolSymbol.BINARY||inherited==CobolSymbol.PACKED_DECIMAL)
+			if(inherited==20||inherited==25||inherited==30||inherited==CobolSymbol.BINARY||inherited==CobolSymbol.PACKED_DECIMAL)
 				usage=inherited;
 		}
 		//do the symbol table and level stack
@@ -1456,21 +1472,18 @@ public class CobolFillTable extends DepthFirstVisitor {
 			/* TuNT1 Add E*/
 		case 10://Compuational-3
 		case 16://Packed-Decimal
-			usage=CobolSymbol.PACKED_DECIMAL;break;
+			usage=30;break; // packed decimal, the same as COMP-3
 			/* TuNT1 Add S*/
 		case 1://Comp
-			usage=20;break;
-			/* TuNT1 Mod E*/
 		case 0://Binary
-			/* TuNT1 Mod S*/
-		//case 1://Comp
-			/* TuNT1 Mod E*/
 		case 5://Comp-4
 		case 7://Computational
 		case 11://Compuational-4
+			usage=20;break; // big-endian binary that keeps the picture's digits (BINARY, COMP-4 ... are COMP)
+			/* TuNT1 Mod E*/
 		case 6://Comp-5
 		case 12://Compuational-5
-			usage=CobolSymbol.BINARY;break;
+			usage=25;break; // native binary: the whole size of the field, not the picture's digits
 		case 13://Display
 			usage=CobolSymbol.DISPLAY; break;
 		case 14://Display-1
@@ -2101,7 +2114,9 @@ public class CobolFillTable extends DepthFirstVisitor {
 				FieldFormat.verifyCobolPicture(props.getPictureString())==CobolSymbol.STRING) {//Alphanumeric  
 			return true;
 		}
-		return false;
+		// A numeric item of USAGE DISPLAY is a string of digits as far as INSPECT is concerned.
+		return props.getPictureString()!=null&&props.getDataUsage()!=20&&props.getDataUsage()!=25&&props.getDataUsage()!=30
+				&&FieldFormat.verifyCobolPicture(props.getPictureString())<CobolSymbol.STRING&&props.getIsFormat();
 	}
 	
 	private boolean isIntegerElement(SymbolProperties pr) {

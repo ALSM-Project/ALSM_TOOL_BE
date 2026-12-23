@@ -69,6 +69,10 @@ public class Cobol2Java extends DepthFirstVisitor {
 	private static ArrayList<String> sourceLst = new ArrayList<>();
 	private static ArrayList<String> sourceLstFirst = new ArrayList<>();
 	private static String strMainFunction=null;
+	private static String entryRunnerCall=null;
+	/** The first named paragraph when statements stand before it: execute() runs them, then falls into this one. */
+	private static String leadingNextParagraph=null;
+	private static String leadingEntryCall=null;
 	/** Every paragraph of the program in source order (EXIT paragraphs too), and those written as methods. */
 	private static final ArrayList<String> paragraphOrder = new ArrayList<>();
 	private static final java.util.Set<String> paragraphMethods = new java.util.HashSet<>();
@@ -272,6 +276,8 @@ public class Cobol2Java extends DepthFirstVisitor {
 
 		if(SymbolTable.getScope().getCurrentProgram()==null)
 			return;
+		collectExitParagraphsWithBody(n);
+		markCicsHandlerUse(n);
 		aLine.push(new StringBuffer());
 		ClassFile.doProgramScope(SymbolTable.getScope().getCurrentProgram(),false);
 		//sourceLst.add("tab()");
@@ -410,10 +416,16 @@ public class Cobol2Java extends DepthFirstVisitor {
 	@Override
 	public void visit(ExitProgramStatement n) {
 		isLastExitStatement=true;
-		//20210707 Update S
-		//sourceLst.add("return null;");
-		sourceLst.add("return ;");
-		//20210707 Update E		
+		// EXIT PROGRAM and GOBACK leave the program wherever they are, also when the paragraph they end
+		// is followed by others: execute() catches the signal (the caller of a CALL goes on after it).
+		sourceLst.add("if (true) throw new CobolSupport.StopRun();");
+		super.visit(n);
+	}
+
+	@Override
+	public void visit(GobackStatement n) {
+		isLastExitStatement=true;
+		sourceLst.add("if (true) throw new CobolSupport.StopRun();");
 		super.visit(n);
 	}
 	@Override
@@ -757,11 +769,11 @@ public class Cobol2Java extends DepthFirstVisitor {
 					//20210707 Update for error Display S
 					//line+=NameUtil.getFormatName2(props,false).replace("%0",
 					//new ExpressionString(props).toString());
-					line+= new ExpressionString(props).toString();					
+					line+= SymbolUtil.displayExpression(props,new ExpressionString(props).toString());
 					//20210707 Update for error Display E					
 				} else {
 					// A 01 group already comes out of NameUtil as model.getX().toString().
-					line+=new ExpressionString(props).toString();
+					line+=SymbolUtil.displayExpression(props,new ExpressionString(props).toString());
 				}
 				break;
 			case 1:
@@ -835,7 +847,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 	@Override
 	public void visit(AddStatement n) {
 		if(n.nodeOptional1.present()||n.nodeOptional.present())
-			doTry();
+			doTryArith();
 		n.addBody.accept(this);
 		if(n.nodeOptional1.present()||n.nodeOptional.present())
 			doCatchArith(n.nodeOptional,n.nodeOptional1);
@@ -1003,7 +1015,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 
 		initExpressionType();
 		if(n.nodeOptional1.present()||n.nodeOptional.present())
-			doTry();
+			doTryArith();
 
 		expression.clear();
 		idOrLiteralList=new Vector();
@@ -1093,6 +1105,23 @@ public class Cobol2Java extends DepthFirstVisitor {
 			doCatchArith(n.nodeOptional,n.nodeOptional1);
 	}
 
+	private int sizeErrorCounter;
+	private final java.util.ArrayDeque<String> sizeErrorVars = new java.util.ArrayDeque<>();
+
+	/**
+	 * Opens the try of an arithmetic statement with an ON SIZE ERROR / NOT ON SIZE ERROR phrase. Stores of the
+	 * statement are tracked (a value that does not fit leaves the item as it was) and the phrase picks the branch.
+	 */
+	private void doTryArith() {
+		String var = "size" + (++sizeErrorCounter) + "__";
+		sizeErrorVars.push(var);
+		sourceLst.add("{");
+		sourceLst.add("tab()");
+		sourceLst.add("final int " + var + " = jp.co.alsm.common.SizeError.begin();");
+		sourceLst.add("try {");
+		sourceLst.add("tab()");
+	}
+
 	private void doTry() {
 		sourceLst.add("try {");
 		sourceLst.add("tab()");
@@ -1101,13 +1130,22 @@ public class Cobol2Java extends DepthFirstVisitor {
 	}
 	
 	private void doCatchArith(Node n,NodeOptional n2) {
-		sourceLst.add("__assertException();");
+		String var = sizeErrorVars.pop();
+		// The size error of a store, or a division by zero, goes to ON SIZE ERROR; otherwise NOT ON SIZE ERROR runs
+		// after the statement's own tracking is closed (so what it stores is not checked against this statement).
+		sourceLst.add("if (jp.co.alsm.common.SizeError.end(" + var + ")) throw new ArithmeticException(\"SIZE ERROR\");");
 		n2.accept(this);
 		sourceLst.add("backTab()");
-		sourceLst.add("} catch(ArithmeticException ae) {");
+		sourceLst.add("} catch(ArithmeticException " + var + "ae) {");
 		sourceLst.add("tab()");
-		exceptionPrintStackTrace("ae");
+		sourceLst.add("jp.co.alsm.common.SizeError.end(" + var + ");");
 		n.accept(this);
+		sourceLst.add("backTab()");
+		sourceLst.add("} finally {");
+		sourceLst.add("tab()");
+		sourceLst.add("jp.co.alsm.common.SizeError.end(" + var + ");");
+		sourceLst.add("backTab()");
+		sourceLst.add("}");
 		sourceLst.add("backTab()");
 		sourceLst.add("}");
 	}
@@ -1134,7 +1172,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 	@Override
 	public void visit(MultiplyStatement n) {
 		if(n.nodeOptional1.present()||n.nodeOptional.present())
-			doTry();
+			doTryArith();
 		n.multiplyBody.accept(this);
 		if(n.nodeOptional1.present()||n.nodeOptional.present())
 			doCatchArith(n.nodeOptional,n.nodeOptional1);
@@ -1166,14 +1204,14 @@ public class Cobol2Java extends DepthFirstVisitor {
 				for(int i=0;i<idOrLiteralList.size();++i) {
 					IdOrLit o=idOrLiteralList.get(i);
 					if (o.Id()!=null) {
-						if(o.isRounded()) {
-							expression.push("__round("+top+"," +String.valueOf(o.Id().getJavaType().maxFractionLength)+")");
-						}
-						else
-							expression.push(top);
-						expressionType=topType;
+						// DIVIDE x INTO y: y = y / x (the dividend was the divisor, and the divisor ran twice).
+						expression.clear();
 						doIdOp(o.Id(),"/");
 						TranslationTable.getInstance().doOp(top,topType,"/");
+						if(o.isRounded()) {
+							String quotient=expression.pop3();
+							expression.push("__round("+quotient+"," +String.valueOf(o.Id().getJavaType().maxFractionLength)+")");
+						}
 						String assign=TranslationTable.getInstance().getAssignString( o.Id(), null,false);
 						sourceLst.add(assign);
 					}
@@ -1325,7 +1363,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 	@Override
 	public void visit(DivideStatement n) {
 		if(n.nodeOptional1.present()||n.nodeOptional.present())
-			doTry();
+			doTryArith();
 		n.divideBody.accept(this);
 		if(n.nodeOptional1.present()||n.nodeOptional.present())
 			doCatchArith(n.nodeOptional,n.nodeOptional1);
@@ -1413,7 +1451,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 	@Override
 	public void visit(ComputeStatement n) {
 		if(n.nodeOptional1.present()||n.nodeOptional.present())
-			doTry();
+			doTryArith();
 		initExpressionType();
 		Stack<IdOrLit> exprLHS= new Stack<IdOrLit>();
 		for(Enumeration<Node> e = n.nodeList.elements();e.hasMoreElements();) {
@@ -1486,6 +1524,66 @@ public class Cobol2Java extends DepthFirstVisitor {
 		}
 	}
 
+	/** Names of paragraphs called ...-EXIT that hold real statements; they are ordinary paragraphs. */
+	private final java.util.Set<String> exitParagraphsWithBody = new java.util.HashSet<String>();
+
+	/**
+	 * A paragraph named X-EXIT is normally just the end of a PERFORM X THRU X-EXIT range (a lone EXIT) and has no
+	 * method. When it holds statements of its own (8599-EXIT. MOVE ... GO TO 0000-START.) it is a real paragraph:
+	 * treating it as a marker dropped its body, so GO TO 8599-EXIT left the paragraph and did nothing.
+	 */
+	private boolean isExitMarker(String name) {
+		return name != null && name.toUpperCase().contains("-EXIT") && !exitParagraphsWithBody.contains(name.toUpperCase());
+	}
+
+	private void collectExitParagraphsWithBody(Node procedureDivision) {
+		exitParagraphsWithBody.clear();
+		procedureDivision.accept(new DepthFirstVisitor() {
+			@Override
+			public void visit(Paragraph p) {
+				final StringBuilder name = new StringBuilder();
+				p.nodeChoice.accept(new DepthFirstVisitor() {
+					@Override
+					public void visit(NodeToken t) {
+						if (name.length() == 0) name.append(t.tokenImage.trim());
+					}
+				});
+				String upper = name.toString().toUpperCase();
+				if (upper.contains("-EXIT")) {
+					final int[] real = { 0 };
+					p.nodeChoice1.accept(new DepthFirstVisitor() {
+						@Override
+						public void visit(Statement st) {
+							Node kind = st.nodeChoice.choice;
+							// EXIT and CONTINUE do nothing: a paragraph holding only those is still a range marker.
+							if (!(kind instanceof ExitStatement) && !(kind instanceof ContinueStatement)) real[0]++;
+							super.visit(st);
+						}
+					});
+					if (real[0] > 0) exitParagraphsWithBody.add(upper);
+				}
+				super.visit(p);
+			}
+		});
+	}
+
+	/**
+	 * The CICS commands reach the translator as EXEC CICS LOAD PROGRAM('CICSnn') tokens (see CicsNormalizer). A program
+	 * with a HANDLE CONDITION or HANDLE ABEND routes failing commands and abends to its paragraphs, which changes how
+	 * execute() and every command after it are generated.
+	 */
+	private void markCicsHandlerUse(Node procedureDivision) {
+		procedureDivision.accept(new DepthFirstVisitor() {
+			@Override
+			public void visit(NodeToken t) {
+				com.res.cobol.cics.CicsCommand cmd = com.res.cobol.cics.CicsCommandRegistry.resolveToken(t.tokenImage);
+				if (cmd != null && (cmd.getOperation() == com.res.cobol.cics.CicsCommand.OperationType.HANDLE_CONDITION
+						|| cmd.getOperation() == com.res.cobol.cics.CicsCommand.OperationType.HANDLE_ABEND))
+					com.res.cobol.cics.CicsCommandRegistry.markHandlersUsed();
+			}
+		});
+	}
+
 	private void printCobolGoto(SymbolProperties props) {
 		//Integer paragraphMarkInteger=(Integer)props.getParagraphMark();
 		//if(paragraphMarkInteger==null||paragraphMarkInteger.intValue()<=0) return;
@@ -1497,11 +1595,11 @@ public class Cobol2Java extends DepthFirstVisitor {
 		// Inside a PERFORM range the runner goes on from the target (see printParagraphRunner);
 		// otherwise the target runs here and the range, if any, ends.
 		if(props.getType()==SymbolConstants.PARAGRAPH) {
-			if(!props.getDataName().contains("-EXIT"))
+			if(!isExitMarker(props.getDataName()))
 				sourceLst.add("if (!goTo__(P__"+props.getJavaName1()+")) "+props.getJavaName1()+"();");
 			else
 				sourceLst.add("goTo__(P__"+props.getJavaName1()+");");
-		} else if(!props.getDataName().contains("-EXIT"))
+		} else if(!isExitMarker(props.getDataName()))
 			sourceLst.add(props.getJavaName1()+"();");
 		sourceLst.add("if (true) return;");
 	}
@@ -1684,10 +1782,11 @@ public class Cobol2Java extends DepthFirstVisitor {
 			{
 				sourceLstFirst=(ArrayList<String>)sourceLst.clone();
 				sourceLst.clear();
+				leadingNextParagraph=paragraphProps.getJavaName1();
 			}
 		}
 		// Update 20210828 E
-		if(!paragraphProps.getDataName().contains("-EXIT")) {
+		if(!isExitMarker(paragraphProps.getDataName())) {
 			paragraphMethods.add(paragraphProps.getJavaName1());
 			sourceLst.add("public void " + paragraphProps.getJavaName1() + "() {");
 			sourceLst.add("tab()");
@@ -1774,9 +1873,13 @@ public class Cobol2Java extends DepthFirstVisitor {
 		n.basis.accept(this);
 		
 		if(n.nodeListOptional.present()) {
+			// a ** b ** c is a ** (b ** c): collect the operands, then combine them from the right.
+			int operands=0;
 			for(Enumeration<Node> e=n.nodeListOptional.elements();e.hasMoreElements();) {
-				Node node = e.nextElement();
-				node.accept(this);
+				e.nextElement().accept(this);
+				operands++;
+			}
+			for(int i=0;i<operands;i++) {
 				ExpressionString arg2=ExpressionString.getExpression();
 				ExpressionString arg1=ExpressionString.getExpression();
 				expression.push(TranslationTable.getInstance().doOp(
@@ -1943,6 +2046,8 @@ public class Cobol2Java extends DepthFirstVisitor {
 			return;
 		for (int i = 0; i < paragraphOrder.size(); i++)
 			classLst.add("private static final int P__" + paragraphOrder.get(i) + " = " + i + ";");
+		// The last paragraph: a CICS HANDLE ... LABEL(x) carries on from x to here, as a GO TO does.
+		classLst.add("private static final int P__END__ = " + (paragraphOrder.size() - 1) + ";");
 		classLst.add("private final java.util.ArrayDeque<int[]> ranges__ = new java.util.ArrayDeque<int[]>();");
 		classLst.add("private int jump__ = -1;");
 		classLst.add("");
@@ -2552,7 +2657,10 @@ public class Cobol2Java extends DepthFirstVisitor {
 				if(((NodeOptional)seq.elementAt(0)).present())
 					doReverseCondition=!doReverseCondition;//Restore
 			} else {
-				relop = mapRelOp(relop, ((NodeOptional)seq.elementAt(0)).present());
+				// "A = 1 OR 2" / "A = 1 OR NOT 2": the operand repeats the previous relation, only NOT may flip it.
+				// (mapRelOp takes the index of a RelationalOperator choice, not an operator constant: passing the
+				// previous operator through it turned every "= 'x' OR 'y'" into "<=".)
+				relop = TranslationTable.getInstance().getReverseOp(relop, ((NodeOptional)seq.elementAt(0)).present());
 			}
 			seq.elementAt(2).accept(this);
 			String top=TranslationTable.getInstance().doCondition(relop, previousRelationSubject, ExpressionString.getExpression(),false);;
@@ -2609,6 +2717,13 @@ public class Cobol2Java extends DepthFirstVisitor {
 		// last getter in the expression (getX() -> isXNumeric()), which only worked for a bare getX()
 		// and broke on model.getX().toString().
 		String subject="String.valueOf("+name+")";
+		// An unsigned/signed integer DISPLAY item holds the characters MOVEd into it ('AB' is not numeric),
+		// but its getter returns the number the characters parse to, so the test reads the stored text.
+		if(props!=null&&!props.isOccurs()&&!props.isAParentInOccurs()&&props.getDataUsage()==com.res.java.lib.CobolSymbol.DISPLAY
+				&&props.getPictureString()!=null&&props.getPictureString().matches("(?i)S?9+(\\(\\d+\\))?")
+				&&name.toString().matches("(?s).*\\.get[A-Za-z0-9_]+\\(\\)")) {
+			subject=name.toString().replaceAll("\\(\\)$","Raw()");
+		}
 		switch(n.nodeChoice.which){
 		case 0:
 			condition.push("Compare.isNumeric("+subject+")");
@@ -2713,6 +2828,39 @@ public class Cobol2Java extends DepthFirstVisitor {
 	private  boolean doReverseCondition=false;
 	private  boolean doUMinus=false;
 	
+	private String sentenceLabel=null;
+	private boolean sentenceUsed=false;
+	private int sentenceCounter=0;
+
+	/**
+	 * NEXT SENTENCE continues after the period that ends the sentence, which can be well outside the IF (it leaves a
+	 * whole PERFORM ... END-PERFORM written as one sentence). Each sentence that uses it is wrapped in a labelled
+	 * block and NEXT SENTENCE becomes a break out of that block.
+	 */
+	private void nextSentence() {
+		if(sentenceLabel==null) return;
+		sentenceUsed=true;
+		sourceLst.add("break "+sentenceLabel+";");
+	}
+
+	@Override
+	public void visit(Sentence n) {
+		String savedLabel=sentenceLabel;
+		boolean savedUsed=sentenceUsed;
+		sentenceLabel="sentence__"+(++sentenceCounter);
+		sentenceUsed=false;
+		int at=sourceLst.size();
+		super.visit(n);
+		if(sentenceUsed) {
+			sourceLst.add(at,"tab()");
+			sourceLst.add(at,sentenceLabel+": {");
+			sourceLst.add("backTab()");
+			sourceLst.add("}");
+		}
+		sentenceLabel=savedLabel;
+		sentenceUsed=savedUsed||false;
+	}
+
 	@Override
 	public void visit(IfStatement n) {
 		initExpressionType();
@@ -2726,8 +2874,11 @@ public class Cobol2Java extends DepthFirstVisitor {
 		case 0:
 			NodeSequence seq =(NodeSequence)n.nodeChoice.choice;
 			seq.elementAt(0).accept(this);
+			if(seq.size()>1&&((NodeOptional)seq.elementAt(1)).present()) nextSentence();
 			break;
 		case 1:
+			nextSentence();
+			break;
 		default:
 		}
 		//n.statementList.accept(this);
@@ -2743,8 +2894,11 @@ public class Cobol2Java extends DepthFirstVisitor {
 				case 0:
 					NodeSequence seq =(NodeSequence)choice.choice;
 					seq.elementAt(0).accept(this);
+					if(seq.size()>1&&((NodeOptional)seq.elementAt(1)).present()) nextSentence();
 					break;
 				case 1:
+					nextSentence();
+					break;
 				default:
 				}
 			}
@@ -2942,6 +3096,9 @@ public class Cobol2Java extends DepthFirstVisitor {
 				doReverseCondition=true;
 				condition=new Stack<String>();;
 				nodeseq.elementAt(2).accept(this);
+				// The loop test is written reversed (while(!until)); the flag must not leak into the next
+				// condition (a SEARCH WHEN after a PERFORM UNTIL came out as Compare.ne).
+				doReverseCondition=false;
 				if(condition!=null&&condition.size()>0) {
 					if(beforeOrAfter==0){	//Before
 						sourceLst.add("while("+condition.pop()+") {");
@@ -2998,6 +3155,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 	}
 
 	private  int beforeOrAfter =0;
+	private int lastVaryingLine=-1;
 	
 	@Override
 	public void visit(BeforeOrAfter n) {
@@ -3041,7 +3199,16 @@ public class Cobol2Java extends DepthFirstVisitor {
 			doReverseCondition=true;
 			condition=new Stack<String>();
 			arg0.condition.accept(this);			
+			doReverseCondition=false;
+			// PERFORM VARYING I ... AFTER J: when I goes up, J is set to its starting value again, also on the
+			// increment that ends the loop (J is 1 after the loop, not the value that stopped it).
+			if(lastVaryingLine>=0&&lastVaryingLine==sourceLst.size()-2&&sourceLst.get(lastVaryingLine).startsWith("for(")
+					&&sourceLst.get(lastVaryingLine).endsWith(") {")) {
+				String outer=sourceLst.get(lastVaryingLine);
+				sourceLst.set(lastVaryingLine,outer.substring(0,outer.length()-3)+", "+init+") {");
+			}
 			sourceLst.add("for("+init+";"+condition.pop()+";"+incr+") {");
+			lastVaryingLine=sourceLst.size()-1;
 			sourceLst.add("tab()");
 			endBlockScopeCriterion.peek().add("}");
 		} else {
@@ -3221,6 +3388,16 @@ public class Cobol2Java extends DepthFirstVisitor {
 		inspectSourceSym=props;
 		super.visit(n);
 	}
+
+	/**
+	 * The text INSPECT examines: the item as stored. A numeric DISPLAY item reads as its formatted digits (with
+	 * the leading zeros), not as the bare number.
+	 */
+	private String inspectSourceText() {
+		if(inspectSourceSym.getJavaType()!=null&&inspectSourceSym.getJavaType().type<CobolSymbol.STRING&&inspectSourceSym.getIsFormat())
+			return NameUtil.getFormatName2(inspectSourceSym,true).replace("%0",NameUtil.getJavaName(inspectSourceSym,false));
+		return new ExpressionString(inspectSourceSym).toString();
+	}
 	
 	/*
 	 *  
@@ -3252,7 +3429,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 	public void visit(TallyingPhrase n) {
 		aLine.push(new StringBuffer());
 		for(Enumeration e=n.nodeList.elements();e.hasMoreElements();) {
-			aLine.peek().append("new CobolString("+new ExpressionString(inspectSourceSym).toString()+")");
+			aLine.peek().append("new CobolString("+inspectSourceText()+")");
 			NodeSequence seq=(NodeSequence)e.nextElement();
 			seq.elementAt(0).accept(this);
 			inspectCounterSym=props;
@@ -3276,6 +3453,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 					NodeList list=(NodeList)seq2.elementAt(1);
 					for(Enumeration e3=list.elements();e3.hasMoreElements();) {
 						NodeSequence seq3=(NodeSequence) e3.nextElement();
+						if(startsWithAllKeyword(seq3.elementAt(0))) aLine.peek().append(".all()");
 						seq3.elementAt(1).accept(this);
 						thisChar=doInspectPhrase1(seq3.elementAt(0));
 						aLine.peek().append(".tally(").append(thisChar).append(")");
@@ -3291,11 +3469,23 @@ public class Cobol2Java extends DepthFirstVisitor {
 		aLine.pop();
 		n.nodeOptional.accept(this);
 	}
+	/**
+	 * In "FIRST 'B' BY 'y' ALL 'A' BY 'z'" the parser reads ALL 'A' as the figurative literal ALL 'A', so the second
+	 * group is taken for one more item of the first and its mode (ALL) is lost. Such a literal starts a new ALL group.
+	 */
+	private boolean startsWithAllKeyword(Node operand) {
+		if(!(operand instanceof NodeChoice)) return false;
+		NodeChoice choice=(NodeChoice)operand;
+		if(!(choice.choice instanceof Literal)) return false;
+		Literal lit=(Literal)choice.choice;
+		return lit.nodeOptional!=null&&lit.nodeOptional.present();
+	}
+
 	@Override
 	public void visit(ReplacingPhrase n) {
 		String byChar,thisChar;
 		aLine.push(new StringBuffer());
-		aLine.peek().append("new CobolString("+new ExpressionString(inspectSourceSym).toString()+")");
+		aLine.peek().append("new CobolString("+inspectSourceText()+")");
 		for(Enumeration<Node> e=n.nodeList.elements();e.hasMoreElements();) {
 			NodeChoice nodechoice = (NodeChoice) e.nextElement();
 			NodeSequence seq=(NodeSequence)nodechoice.choice;
@@ -3316,6 +3506,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 				NodeList list=(NodeList)seq2.elementAt(1);
 				for(Enumeration<Node> e2=list.elements();e2.hasMoreElements();) {
 					NodeSequence seq3=(NodeSequence) e2.nextElement();
+					if(startsWithAllKeyword(seq3.elementAt(0))) aLine.peek().append(".all()");
 					seq3.elementAt(3).accept(this);
 					thisChar=doInspectPhrase1(seq3.elementAt(0));
 					byChar=doInspectPhrase1(seq3.elementAt(2));
@@ -3336,10 +3527,12 @@ public class Cobol2Java extends DepthFirstVisitor {
 		String from=doInspectPhrase1(n.nodeChoice);
 		String to=doInspectPhrase1(n.nodeChoice1);
 		aLine.push(new StringBuffer());
-		aLine.peek().append("new CobolString("+new ExpressionString(inspectSourceSym)+")");
+		aLine.peek().append("new CobolString("+inspectSourceText()+")");
 		n.nodeListOptional.accept(this);
 		aLine.peek().append(".convert(").append(from).append(',').append(to).append(')').append(".toString()");
-		line=NameUtil.getJavaName(inspectSourceSym,true).replace("%0",aLine.peek().toString())+";";
+		expression.push(aLine.peek().toString());
+		expressionType=CobolSymbol.STRING;
+		line=TranslationTable.getInstance().getAssignString(inspectSourceSym,null,false,true);
 		sourceLst.add(line);
 		aLine.pop();
 	}
@@ -3563,8 +3756,8 @@ public class Cobol2Java extends DepthFirstVisitor {
 						initProps.setIndexesWorkSpace(new ArrayList<String>());
 					for(SymbolProperties par:initProps.getOccursParents()) {
 						String idxStr="idx"+String.valueOf(idx++);
-						sourceLst.add("for(int "+idxStr+"=1;"+
-								idxStr+"<="+String.valueOf(par.getMaxOccurs())+
+						sourceLst.add("for(int "+idxStr+"=0;"+
+								idxStr+"<"+String.valueOf(par.getMaxOccurs())+
 								";++"+idxStr+") {");
 						sourceLst.add("tab()");
 						initProps.getIndexesWorkSpace().add(idxStr);
@@ -3622,6 +3815,32 @@ public class Cobol2Java extends DepthFirstVisitor {
 		case CobolSymbol.BIGDECIMAL: return "asBigDecimal";
 		default: return "asString";
 		}
+	}
+
+	/** .withKey(offset, length) of an INDEXED file's primary key, so the file is kept in key order. */
+	private static String keyDeclaration(SymbolProperties file) {
+		if (!file.isIndexedFile() || !(file.getOtherData2() instanceof SymbolProperties))
+			return "";
+		SymbolProperties key = (SymbolProperties) file.getOtherData2();
+		SymbolProperties record = key;
+		while (record.getParent() != null && record.getParent().getType() == SymbolConstants.DATA
+				&& record.getLevelNumber() != 1)
+			record = record.getParent();
+		return ".withKey(" + (key.getOffset() - record.getOffset()) + "," + key.getLength() + ")";
+	}
+
+	/**
+	 * The text a keyed READ, START or DELETE looks for. A numeric key is compared as the digits the file holds, so
+	 * PIC 9(11) value 7 is "00000000007" (String.valueOf gave "7", which no record has).
+	 */
+	private static String keyText(SymbolProperties key) {
+		String name = NameUtil.getJavaName(key, false);
+		if (!key.isSigned()) {
+			String shown = SymbolUtil.displayExpression(key, name);
+			if (!shown.equals(name))
+				return shown;
+		}
+		return "String.valueOf(" + name + ")";
 	}
 
 	/** How many OCCURS tables enclose the item, itself included: one subscript for each. */
@@ -3851,15 +4070,27 @@ public class Cobol2Java extends DepthFirstVisitor {
 			while (keyRecord.getParent() != null && keyRecord.getParent().getType() == SymbolConstants.DATA
 					&& keyRecord.getLevelNumber() != 1)
 				keyRecord = keyRecord.getParent();
-			String keyStr = "String.valueOf(" + NameUtil.getJavaName(keyProps, false) + "),"
+			String keyStr = keyText(keyProps) + ","
 					+ String.valueOf(keyProps.getOffset() - keyRecord.getOffset()) + ","
 					+ String.valueOf(keyProps.getLength());
 			readCall = fileProps.getJavaName1() + ".readByKey(" + keyStr + ")";
 		}
 		// The runtime FileRecord hands back the record as text; it is stored into the
 		// file's record through the same accessor every other MOVE uses.
+		boolean variableRead = fileProps.getRecordDependingOn() != null && fileProps.isSequentialFile();
+		if (variableRead) {
+			// A short record fills only its own bytes of the record area; the rest keeps what it held.
+			String current = new ExpressionString(props).toString();
+			current = TranslationTable.getInstance().convertType(current, CobolSymbol.GROUP, props.getJavaType().type);
+			readCall = "jp.co.alsm.config.CallSupport.overlay(" + current + ", " + readCall + ")";
+		}
 		String assign=NameUtil.getJavaName(props,true).replace("%0", readCall);
 		sourceLst.add(assign+";");
+		if (variableRead) {
+			// RECORD VARYING ... DEPENDING ON: the item holds the length of the record just read.
+			sourceLst.add(NameUtil.getJavaName(fileProps.getRecordDependingOn(), true).replace("%0",
+					fileProps.getJavaName1() + ".getLastRecordLength()") + ";");
+		}
 		if(n.nodeOptional2.present()) {
 			saveProps=props;props=null;
 			n.nodeOptional2.accept(this);
@@ -3901,6 +4132,8 @@ public class Cobol2Java extends DepthFirstVisitor {
 		sourceLst.add("} catch(java.io.IOException ioe) {");
 		sourceLst.add("tab()");
 		abendWithoutStatus(fileProps, "ioe");
+		// A failed READ still sets FILE STATUS, like the WRITE/REWRITE/DELETE handlers do.
+		printFileStatus(fileProps);
 		doDeclaratives(declConditions.split(","));
 		sourceLst.add("backTab()");
 		sourceLst.add("}");
@@ -3947,7 +4180,12 @@ public class Cobol2Java extends DepthFirstVisitor {
 					assign=new ExpressionString(props).toString();
 					assign=TranslationTable.getInstance().convertType(assign,CobolSymbol.GROUP, props.getJavaType().type);
 				}
-				sourceLst.add(fileProps.getJavaName1()+".write("+assign+");");
+				if(fileProps.getRecordDependingOn()!=null&&fileProps.isSequentialFile())
+					// RECORD VARYING ... DEPENDING ON: only that many bytes of the record are written.
+					sourceLst.add(fileProps.getJavaName1()+".write("+assign+","
+							+new ExpressionString(fileProps.getRecordDependingOn()).toString()+");");
+				else
+					sourceLst.add(fileProps.getJavaName1()+".write("+assign+");");
 			}
 			if(n.nodeOptional1.present()&&((AdvancingPhrase)n.nodeOptional1.node).nodeChoice.which==0) 
 				n.nodeOptional1.accept(this);
@@ -4089,7 +4327,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 				while(keyRecord.getParent()!=null&&keyRecord.getParent().getType()==SymbolConstants.DATA
 						&&keyRecord.getLevelNumber()!=1)
 					keyRecord=keyRecord.getParent();
-				String keyStr="String.valueOf("+NameUtil.getJavaName(props,false)+"),"
+				String keyStr=keyText(props)+","
 						+String.valueOf(props.getOffset()-keyRecord.getOffset())+","+String.valueOf(props.getLength());
 				NodeChoice nodechoice = (NodeChoice)((NodeSequence)n.nodeOptional.node).elementAt(2);
 				switch(nodechoice.which) {
@@ -4165,7 +4403,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 			while (keyRecord.getParent() != null && keyRecord.getParent().getType() == SymbolConstants.DATA
 					&& keyRecord.getLevelNumber() != 1)
 				keyRecord = keyRecord.getParent();
-			String keyStr = "String.valueOf(" + NameUtil.getJavaName(keyProps, false) + "),"
+			String keyStr = keyText(keyProps) + ","
 					+ String.valueOf(keyProps.getOffset() - keyRecord.getOffset()) + ","
 					+ String.valueOf(keyProps.getLength());
 			deleteCall = fileProps.getJavaName1()+".deleteByKey("+keyStr+");";
@@ -4319,8 +4557,31 @@ public class Cobol2Java extends DepthFirstVisitor {
 		sourceLst.add("{");
 		sourceLst.add("tab()");
 		sourceLst.add("Object[] callArgs__ = new Object[] { "+args+" };");
-		sourceLst.add("CallSupport.call("+program+", callArgs__);");
-		sourceLst.addAll(copyBack);
+		boolean onException=n.nodeOptional1.present()||n.nodeOptional2.present();
+		boolean notOnException=n.nodeOptional3.present();
+		if(onException||notOnException) {
+			// ON EXCEPTION / ON OVERFLOW run when the program cannot be found, NOT ON EXCEPTION when
+			// it was called. Without either clause an unknown program ends the run, as in COBOL.
+			sourceLst.add("if(CallSupport.available("+program+")) {");
+			sourceLst.add("tab()");
+			sourceLst.add("CallSupport.returnCode(getReturnCode__());");
+			sourceLst.add("CallSupport.call("+program+", callArgs__);");
+			sourceLst.add("setReturnCode__(CallSupport.returnCode());");
+			sourceLst.addAll(copyBack);
+			if(notOnException) n.nodeOptional3.accept(this);
+			sourceLst.add("backTab()");
+			sourceLst.add("} else {");
+			sourceLst.add("tab()");
+			if(n.nodeOptional1.present()) n.nodeOptional1.accept(this);
+			if(n.nodeOptional2.present()) n.nodeOptional2.accept(this);
+			sourceLst.add("backTab()");
+			sourceLst.add("}");
+		} else {
+			sourceLst.add("CallSupport.returnCode(getReturnCode__());");
+			sourceLst.add("CallSupport.call("+program+", callArgs__);");
+			sourceLst.add("setReturnCode__(CallSupport.returnCode());");
+			sourceLst.addAll(copyBack);
+		}
 		sourceLst.add("backTab()");
 		sourceLst.add("}");
 		/* TuNT1 S
@@ -4473,7 +4734,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 					if(aLine.peek().length()>0)	aLine.peek().append(',');
 					String idx="idx"+String.valueOf(i+1);
 					aLine.peek().append(idx);
-					sourceLst.add("for(int "+idx+"=1;"+idx+"<="+String.valueOf(occursPar.getMaxOccurs())+";++"+idx+") {");
+					sourceLst.add("for(int "+idx+"=0;"+idx+"<"+String.valueOf(occursPar.getMaxOccurs())+";++"+idx+") {");
 					sourceLst.add("tab()");
 				}
 			}
@@ -4492,13 +4753,16 @@ public class Cobol2Java extends DepthFirstVisitor {
 		if(a==null||a.size()<=0) return;
 		int saveIdx=idx,i=idx;
 		for(SymbolProperties ch:a){
+			// INITIALIZE of a group leaves the items that redefine another one alone: the
+			// redefined item is the one that is initialised.
+			if(ch.getRedefines()!=null) continue;
 			if(ch.isOccurs()) {
 				for(;i<ch.getOccursParents().size();++i){
 					SymbolProperties occursPar=ch.getOccursParents().get(i);
 					if(aLine.peek().length()>0)aLine.peek().append(',');
 					String ix="idx"+String.valueOf(i+1);
 					aLine.peek().append(ix);
-					sourceLst.add("for(int "+ix+"=1;" +ix+"<="+
+					sourceLst.add("for(int "+ix+"=0;" +ix+"<"+
 							String.valueOf(occursPar.getMaxOccurs())+";++"+ix+") {");
 					sourceLst.add("tab()");
 				
@@ -4519,6 +4783,21 @@ public class Cobol2Java extends DepthFirstVisitor {
 		}
 	}
 	
+	/** The REPLACING value for the category of this item (0 alphabetic, 1 alphanumeric, 2 numeric,
+	 *  3 alphanumeric-edited, 4 numeric-edited), or null when the statement has none for it. */
+	private String initializeReplacement(SymbolProperties p) {
+		if(replacingValues==null||replacingValues.isEmpty()) return null;
+		String pic=p.getPictureString();
+		if(pic==null) return null;
+		String upper=pic.toUpperCase();
+		int category;
+		if(upper.indexOf('X')>=0) category=upper.matches("[XB0/(),0-9]*")?1:3;
+		else if(upper.indexOf('A')>=0&&upper.indexOf('9')<0) category=0;
+		else if(SymbolUtil.isNumericEditedPicture(upper)) category=4;
+		else category=2;
+		return replacingValues.get(category);
+	}
+
 	private void doInitializeVerb(SymbolProperties p,int idx) {
 		int saveIdx=idx,i=idx;
 		if(p.isOccurs()) {
@@ -4527,18 +4806,55 @@ public class Cobol2Java extends DepthFirstVisitor {
 				if(aLine.peek().length()>0)aLine.peek().append(',');
 				String ix="idx"+String.valueOf(i+1);
 				aLine.peek().append(ix);
-				sourceLst.add("for(int "+ix+"=1;" +ix+"<="+
+				sourceLst.add("for(int "+ix+"=0;" +ix+"<"+
 						String.valueOf(occursPar.getMaxOccurs())+";++"+ix+") {");
 				sourceLst.add("tab()");
 			}
 		}
 		if(!p.isElementData()) doInitializeVerb(p.getChildren(),i);
+		else if(p.getIsFiller()) {
+			// INITIALIZE leaves FILLER items as they are.
+		}
 		else	{
 			p.setIndexesWorkSpace(new ArrayList<String>());
 			p.getIndexesWorkSpace().add(aLine.peek().toString());
+			// REPLACING <category> BY x: items of that category get x instead of spaces / zeros.
+			String replacing=initializeReplacement(p);
+			if(replacing==null&&!replacingValues.isEmpty()) {
+				// With REPLACING, only the categories it names are initialised; the others keep their value.
+				if(p.isOccurs()) {
+					for(;i>saveIdx;--i){
+						if(aLine.peek().length()>0) {
+							int temp;
+							aLine.peek().delete((((temp=aLine.lastIndexOf(","))<0)?0:temp),aLine.peek().length());
+						}
+						sourceLst.add("backTab()");
+						sourceLst.add("}");
+					}
+				}
+				return;
+			}
+			if(replacing!=null) {
+				expression.push(replacing);
+				expressionType=replacing.startsWith("\"")?CobolSymbol.STRING:(replacing.contains(".")?CobolSymbol.BIGDECIMAL:CobolSymbol.INTEGER);
+				sourceLst.add(TranslationTable.getInstance().getAssignString(p, null, false,true));
+				if(p.isOccurs()) {
+					for(;i>saveIdx;--i){
+						if(aLine.peek().length()>0) {
+							int temp;
+							aLine.peek().delete((((temp=aLine.lastIndexOf(","))<0)?0:temp),aLine.peek().length());
+						}
+						sourceLst.add("backTab()");
+						sourceLst.add("}");
+					}
+				}
+				return;
+			}
 			switch(p.getJavaType().type) {
 			case Constants.CHAR:
-				expression.push("\' \'");expressionType=CobolSymbol.CHAR;
+				// A one-character item is a String in the Model: ' ' (a char) went through the int
+				// setter and left "32" (cut to "3") in the item.
+				expression.push("\" \"");expressionType=CobolSymbol.STRING;
 				sourceLst.add(TranslationTable.getInstance().getAssignString(p, null, false,true));break;
 			case Constants.BYTE:
 			case Constants.SHORT:
@@ -4751,6 +5067,8 @@ public class Cobol2Java extends DepthFirstVisitor {
 		sourceLst.clear();
 		sourceLstFirst.clear();
 		strMainFunction = null;
+		leadingNextParagraph = null;
+		leadingEntryCall = null;
 		paragraphOrder.clear();
 		paragraphMethods.clear();
 		level88Getters.clear();
@@ -4778,8 +5096,17 @@ public class Cobol2Java extends DepthFirstVisitor {
 					strLen = String.valueOf(child.getLength()) + ((child.getAdjustedLength() != child.getLength())
 							? ("," + String.valueOf(child.getAdjustedLength()))
 							: "");
+					// ORGANIZATION SEQUENTIAL is record sequential: fixed records with no line terminator, as GnuCOBOL
+					// and the mainframe write them. LINE SEQUENTIAL and the others keep the line-based files.
 					classLst.add("private FileRecord " + child.getJavaName1() + " = (new FileRecord()).withRecLen("
-							+ strLen + ");");
+							+ strLen + ")" + (child.isSequentialFile() ? ".withCRLF(false)" : "")
+							+ (child.isSequentialFile() && child.getRecordDependingOnName() != null ? ".withVariableRecords()" : "")
+							+ keyDeclaration(child)
+							// ACCESS MODE IS RANDOM / DYNAMIC: WRITE and REWRITE of an I-O file are allowed by key.
+							+ (child.isIndexedFile() && (child.isRandomAccess() || child.isDynamicAccess())
+									? ".withAccessMode(" + (child.isRandomAccess() ? "FileRecord.RANDOM_ACCESS" : "FileRecord.DYNAMIC_ACCESS") + ")"
+									: "")
+							+ ";");
 					// }
 				}
 			}
@@ -4787,6 +5114,16 @@ public class Cobol2Java extends DepthFirstVisitor {
 		classLst.add("");
 		classLst.addAll(level88Getters);
 		level88Getters.clear();
+		// The program starts at its first paragraph and, like COBOL, falls through to the ones after it.
+		entryRunnerCall = (strMainFunction != null && paragraphOrder.size() > 1 && paragraphOrder.contains(strMainFunction))
+				? "perform__(P__" + strMainFunction + ", P__" + paragraphOrder.get(paragraphOrder.size() - 1) + ");"
+				: null;
+		// Statements before the first paragraph header: after them COBOL falls into that paragraph and on.
+		leadingEntryCall = (strMainFunction == null && leadingNextParagraph != null && paragraphOrder.contains(leadingNextParagraph))
+				? (paragraphOrder.size() > 1
+						? "perform__(P__" + leadingNextParagraph + ", P__" + paragraphOrder.get(paragraphOrder.size() - 1) + ");"
+						: leadingNextParagraph + "();")
+				: null;
 		printParagraphRunner(classLst);
 		// Entry point for CALL ... USING: the caller's values become this program's LINKAGE items,
 		// the program runs, and the items are handed back the same way.
@@ -4797,7 +5134,15 @@ public class Cobol2Java extends DepthFirstVisitor {
 			String[] item = procedureUsing.get(i);
 			classLst.add("if (args.length > " + i + ") " + item[1].replace("%0", "CallSupport." + item[2] + "(args[" + i + "])") + ";");
 		}
+		// RETURN-CODE is one value shared by the caller and the called program.
+		classLst.add("returnCode__ = CallSupport.returnCode();");
+		classLst.add("calledBySubprogram__ = true;");
+		classLst.add("try {");
 		classLst.add("execute(null, null);");
+		classLst.add("} finally {");
+		classLst.add("calledBySubprogram__ = false;");
+		classLst.add("}");
+		classLst.add("CallSupport.returnCode(returnCode__);");
 		for (int i = 0; i < procedureUsing.size(); i++) {
 			String[] item = procedureUsing.get(i);
 			classLst.add("if (args.length > " + i + ") args[" + i + "] = " + item[0] + ";");
@@ -4805,9 +5150,16 @@ public class Cobol2Java extends DepthFirstVisitor {
 		classLst.add("backTab()");
 		classLst.add("}");
 		classLst.add("");
+		// A job started with PARM=text (the JCL EXEC PARM) hands that text to the program's first USING item, as the
+		// two-byte length followed by the text.
+		String parmSetter = procedureUsing.isEmpty() ? null
+				: procedureUsing.get(0)[1].replace("%0", "CallSupport.parm((String) jobParameters.get(\"PARM\"))");
 		procedureUsing.clear();
 		// The RETURN-CODE special register is not a declared data item.
 		classLst.add("private int returnCode__;");
+		classLst.add("");
+		classLst.add("// True while another program CALLs this one: the arguments come from the caller, not from the job PARM.");
+		classLst.add("private boolean calledBySubprogram__;");
 		classLst.add("");
 		classLst.add("public int getReturnCode__() {");
 		classLst.add("tab()");
@@ -4827,6 +5179,8 @@ public class Cobol2Java extends DepthFirstVisitor {
 		classLst.add("tab()");
 		classLst.add("try {");
 		classLst.add("tab()");
+		if (parmSetter != null)
+			classLst.add("if (!calledBySubprogram__ && jobParameters != null && jobParameters.get(\"PARM\") != null) " + parmSetter + ";");
 		if (fileLst != null) {
 			classLst.add("");
 			for (SymbolProperties child : fileLst) {
@@ -4860,8 +5214,19 @@ public class Cobol2Java extends DepthFirstVisitor {
 			sourceLstFirst.addAll(sourceLst);
 			sourceLst.clear();
 		}
+		boolean cicsHandlers = com.res.cobol.cics.CicsCommandRegistry.currentProgramUsesHandlers();
+		if (cicsHandlers) {
+			// A CICS condition or abend routine (HANDLE CONDITION / HANDLE ABEND) takes over after the code that
+			// raised it is unwound: the loop runs the routine's paragraphs, and any later jump the same way.
+			classLst.add("Runnable cicsHandler__ = null;");
+			classLst.add("for (;;) {");
+			classLst.add("tab()");
+			classLst.add("try {");
+			classLst.add("tab()");
+			classLst.add("if (cicsHandler__ != null) { Runnable run__ = cicsHandler__; cicsHandler__ = null; run__.run(); break; }");
+		}
 		if (strMainFunction != null)
-			classLst.add(strMainFunction + "();");
+			classLst.add(entryRunnerCall != null ? entryRunnerCall : strMainFunction + "();");
 		else
 			// The first paragraph runs inline in execute(), which returns a RepeatStatus.
 			for (String line : sourceLstFirst) {
@@ -4873,6 +5238,20 @@ public class Cobol2Java extends DepthFirstVisitor {
 				else
 					classLst.add(line);
 			}
+		if (strMainFunction == null && leadingEntryCall != null)
+			classLst.add(leadingEntryCall);
+		if (cicsHandlers) {
+			classLst.add("break;");
+			classLst.add("backTab()");
+			classLst.add("} catch (jp.co.alsm.cics.CicsControlFlowException cfe) {");
+			classLst.add("tab()");
+			classLst.add("if (cfe.getKind() != jp.co.alsm.cics.CicsControlFlowException.Kind.HANDLER) throw cfe;");
+			classLst.add("cicsHandler__ = cfe.getHandler();");
+			classLst.add("backTab()");
+			classLst.add("}");
+			classLst.add("backTab()");
+			classLst.add("}");
+		}
 		// classLst.add("init();");
 		// classLst.add("while (true) {");
 		// classLst.add("tab()");
@@ -4968,6 +5347,8 @@ public class Cobol2Java extends DepthFirstVisitor {
 		 sourceLstFirst.clear();
 		 /*Add 20210827 E*/
 		strMainFunction = null;
+		leadingNextParagraph = null;
+		leadingEntryCall = null;
 		/*
 		 * if (fileLst != null) { for (SymbolProperties item : fileLst) {
 		 * printLn(item.getDataName() +" "+ item.getOtherName()); } }
@@ -5017,13 +5398,23 @@ public class Cobol2Java extends DepthFirstVisitor {
 				}
 			}
 		}
-		aLine.peek().append(bLine.peek()).append(".unString();");
+		String startPointer="1";
+		if(n.nodeOptional1.present()) {
+			// WITH POINTER p: the scan starts at the value p holds now (it was always started at 1).
+			props=null;literal=null;
+			n.nodeOptional1.accept(this);
+			if(props!=null) startPointer=NameUtil.getJavaName(props,false);
+			props=null;literal=null;
+		}
+		aLine.peek().append(bLine.peek()).append(".unString("+startPointer+");");
 		String tempVar="temp"+String.valueOf(SymbolTable.tempVariablesMark++);
 		aLine.peek().insert(0,"CobolString "+tempVar+" = ");
 		sourceLst.add(aLine.peek().toString());int i=0;
 		for(Enumeration<Node> e2=n.nodeList.elements();e2.hasMoreElements();) {
 			NodeSequence nodeseq3=(NodeSequence)e2.nextElement();
 			nodeseq3.elementAt(0).accept(this);
+			// Receiving fields that come after the source is used up keep their value.
+			sourceLst.add("if("+tempVar+".moreUnString()) {");
 			bLine.push(new StringBuffer());
 			expressionType=Constants.STRING;
 			expression.push(bLine.peek().append(tempVar).append(".getUnString()").toString());
@@ -5043,6 +5434,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 				expression.push(bLine.peek().append(tempVar).append(".getUnStringCount()").toString());
 				sourceLst.add(TranslationTable.getInstance().getAssignString(props,null, false));
 			}
+			sourceLst.add("}");
 			i++;
 		}
 		if(n.nodeOptional1.present()) {
@@ -5065,7 +5457,7 @@ public class Cobol2Java extends DepthFirstVisitor {
 		aLine.pop();bLine.pop();
 		
 		if(n.nodeOptional3.present()||n.nodeOptional4.present()) {
-			sourceLst.add("__assertException();");
+			sourceLst.add(tempVar+".assertNoOverflow();");
 			if(n.nodeOptional4.present()) {//Not On OverFlow
 				n.nodeOptional4.accept(this);
 			} 
@@ -5083,10 +5475,15 @@ public class Cobol2Java extends DepthFirstVisitor {
 
 	@Override
 	public void visit(SearchStatement n) {
+		doReverseCondition=false;
 		n.qualifiedDataName.accept(this);
 		if(!props.isOccurs()) reportError(n,"Search Statement is valid only on tables with Occurs clause.");
 		if(props.getMajorIndex()==null)reportError(n,"Search Statement is valid only on tables with INDEXED BY.");
 		SymbolProperties table = props;
+		if(n.nodeOptional.present()&&table.getMajorIndex()!=null) {
+			// SEARCH ALL looks at the whole table whatever the index holds (a plain SEARCH starts at it).
+			sourceLst.add(NameUtil.getJavaName(table.getMajorIndex(),true).replace("%0","1")+";");
+		}
 		props=null;
 		n.nodeOptional1.accept(this);
 		SymbolProperties varying=props;

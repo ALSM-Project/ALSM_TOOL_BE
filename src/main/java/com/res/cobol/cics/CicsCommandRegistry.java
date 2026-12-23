@@ -62,8 +62,25 @@ public final class CicsCommandRegistry {
 		return COMMANDS_BY_ID.get(clean);
 	}
 
+	private static final ThreadLocal<Boolean> HANDLERS_USED = new ThreadLocal<Boolean>() {
+		@Override
+		protected Boolean initialValue() {
+			return Boolean.FALSE;
+		}
+	};
+
+	/** The program being translated has EXEC CICS HANDLE CONDITION / HANDLE ABEND. */
+	public static void markHandlersUsed() {
+		HANDLERS_USED.set(Boolean.TRUE);
+	}
+
+	public static boolean currentProgramUsesHandlers() {
+		return HANDLERS_USED.get();
+	}
+
 	public static void beginProgram() {
 		CURRENT_PROGRAM_COMMANDS.get().clear();
+		HANDLERS_USED.set(Boolean.FALSE);
 	}
 
 	public static void recordForCurrentProgram(CicsCommand command) {

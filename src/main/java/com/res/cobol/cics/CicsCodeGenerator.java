@@ -72,6 +72,9 @@ public final class CicsCodeGenerator {
 		case HANDLE_CONDITION:
 			emitHandleCondition(cmd, out);
 			break;
+		case HANDLE_ABEND:
+			emitHandleAbend(cmd, out);
+			break;
 		case HANDLE_AID:
 			emitHandleAid(cmd, out);
 			break;
@@ -129,6 +132,17 @@ public final class CicsCodeGenerator {
 			break;
 		}
 		emitRespSync(cmd, out);
+		// A failing command without RESP or NOHANDLE goes to the label of its HANDLE CONDITION (or ERROR).
+		if (CicsCommandRegistry.currentProgramUsesHandlers() && cmd.getResp() == null && !cmd.isNoHandle()
+				&& cmd.getOperation() != CicsCommand.OperationType.HANDLE_CONDITION
+				&& cmd.getOperation() != CicsCommand.OperationType.HANDLE_ABEND
+				&& cmd.getOperation() != CicsCommand.OperationType.HANDLE_AID
+				&& cmd.getOperation() != CicsCommand.OperationType.IGNORE_CONDITION
+				&& cmd.getOperation() != CicsCommand.OperationType.RETURN
+				&& cmd.getOperation() != CicsCommand.OperationType.XCTL
+				&& cmd.getOperation() != CicsCommand.OperationType.ABEND) {
+			out.add(RUNTIME + ".dispatchCondition();");
+		}
 	}
 
 	private static void emitRead(CicsCommand cmd, List<String> out) {
@@ -229,12 +243,42 @@ public final class CicsCodeGenerator {
 		cmd.setSupportLevel(CicsCommand.SupportLevel.SUPPORTED);
 	}
 
+	/** A COBOL paragraph name as the Java code that runs from it to the end of the program (GO TO semantics). */
+	private static String runFrom(String label) {
+		SymbolProperties paragraph = label == null ? null
+				: SymbolTable.getScope().lookup(label.trim(), SymbolConstants.PARAGRAPH);
+		return paragraph == null ? null : "() -> perform__(P__" + paragraph.getJavaName1() + ", P__END__)";
+	}
+
 	private static void emitHandleCondition(CicsCommand cmd, List<String> out) {
 		for (Map.Entry<String, String> e : cmd.getOptions().entrySet()) {
-			out.add(RUNTIME + ".handleCondition(\"" + e.getKey() + "\", () -> {});");
+			String key = e.getKey().toUpperCase(Locale.ROOT);
+			if ("RESP".equals(key) || "RESP2".equals(key)) continue;
+			String label = e.getValue();
+			// HANDLE CONDITION NOTFND (no label) leaves the condition unhandled again.
+			String handler = label == null || label.trim().isEmpty() ? null : runFrom(label);
+			if (handler != null) {
+				out.add(RUNTIME + ".handleCondition(\"" + key + "\", " + handler + ");");
+			} else {
+				out.add(RUNTIME + ".ignoreCondition(\"" + key + "\");");
+			}
 		}
-		cmd.setSupportLevel(CicsCommand.SupportLevel.PARTIAL);
-		cmd.setSupportNote("HANDLE CONDITION registered; paragraph jump requires structured block or EIBRESP check.");
+		cmd.setSupportLevel(CicsCommand.SupportLevel.SUPPORTED);
+	}
+
+	private static void emitHandleAbend(CicsCommand cmd, List<String> out) {
+		String handler = cmd.hasFlag("CANCEL") || cmd.hasFlag("RESET") ? null : runFrom(cmd.getOption("LABEL"));
+		if (handler != null) {
+			out.add(RUNTIME + ".handleAbend(" + handler + ");");
+			cmd.setSupportLevel(CicsCommand.SupportLevel.SUPPORTED);
+		} else if (cmd.hasFlag("CANCEL") || cmd.hasFlag("RESET")) {
+			out.add(RUNTIME + ".handleAbend(null);");
+			cmd.setSupportLevel(CicsCommand.SupportLevel.SUPPORTED);
+		} else {
+			out.add("// UNSUPPORTED CICS: HANDLE ABEND PROGRAM(...)");
+			cmd.setSupportLevel(CicsCommand.SupportLevel.UNSUPPORTED);
+			cmd.setSupportNote("HANDLE ABEND PROGRAM(...) transfers to another program, which is not supported.");
+		}
 	}
 
 	private static void emitHandleAid(CicsCommand cmd, List<String> out) {
@@ -270,8 +314,16 @@ public final class CicsCodeGenerator {
 		String mapset = stringExpr(cmd.getMapset(), "\"\"");
 		String recVar = "_cicsMap" + cmd.getId();
 		out.add("Object " + recVar + " = " + RUNTIME + ".receiveMap(" + map + ", " + mapset + ");");
+		String received = "(" + recVar + " == null ? null : String.valueOf(" + recVar + "))";
 		if (cmd.getInto() != null) {
-			emitAssignString(cmd.getInto(), recVar + " == null ? null : String.valueOf(" + recVar + ")", out, true);
+			emitAssignString(cmd.getInto(), received, out, true);
+		} else if (cmd.getMap() != null) {
+			// RECEIVE MAP('COSGN0A') without INTO fills the symbolic input map, which the BMS compiler names
+			// after the map with an I (COSGN0AI).
+			String symbolicMap = stripQuotes(cmd.getMap(), "") + "I";
+			if (!symbolicMap.equals("I") && lookup(symbolicMap) != null) {
+				emitAssignString(symbolicMap, received, out, true);
+			}
 		}
 		cmd.setSupportLevel(CicsCommand.SupportLevel.SUPPORTED);
 	}
@@ -326,22 +378,44 @@ public final class CicsCodeGenerator {
 		cmd.setSupportLevel(CicsCommand.SupportLevel.SUPPORTED);
 	}
 
+	/** DATESEP('-') is the separator; a bare DATESEP means '/', and no DATESEP means no separator at all. */
+	private static String dateSeparator(CicsCommand cmd) {
+		String value = cmd.getOption("DATESEP");
+		if (value != null && !value.trim().isEmpty()) return stripQuotes(value, "/");
+		return cmd.hasFlag("DATESEP") || value != null ? "/" : "";
+	}
+
+	private static String timeSeparator(CicsCommand cmd) {
+		String value = cmd.getOption("TIMESEP");
+		if (value != null && !value.trim().isEmpty()) return stripQuotes(value, ":");
+		return cmd.hasFlag("TIMESEP") || value != null ? ":" : "";
+	}
+
 	private static void emitFormatTime(CicsCommand cmd, List<String> out) {
 		String abstime = cmd.getAbsTime() != null ? "new java.math.BigDecimal(String.valueOf(" + exprOf(cmd.getAbsTime()) + "))" : "null";
-		if (cmd.getOption("MMDDYY") != null) {
-			String sep = stripQuotes(cmd.getOption("DATESEP"), "/");
-			emitAssignString(cmd.getOption("MMDDYY"), RUNTIME + ".formatTime(" + abstime + ", \"MM" + sep + "dd" + sep + "yy\")", out, false);
-		}
-		if (cmd.getOption("MMDDYYYY") != null) {
-			String sep = stripQuotes(cmd.getOption("DATESEP"), "/");
-			emitAssignString(cmd.getOption("MMDDYYYY"), RUNTIME + ".formatTime(" + abstime + ", \"MM" + sep + "dd" + sep + "yyyy\")", out, false);
-		}
-		if (cmd.getOption("YYDDD") != null) {
-			emitAssignString(cmd.getOption("YYDDD"), RUNTIME + ".formatTime(" + abstime + ", \"yyDDD\")", out, false);
+		String sep = dateSeparator(cmd);
+		// Every date option the command names is filled: FORMATTIME ... YYYYMMDD(D) DATESEP('-') TIME(T) TIMESEP.
+		String[][] dates = {
+			{ "MMDDYY", "MM" + sep + "dd" + sep + "yy" },
+			{ "MMDDYYYY", "MM" + sep + "dd" + sep + "yyyy" },
+			{ "DDMMYY", "dd" + sep + "MM" + sep + "yy" },
+			{ "DDMMYYYY", "dd" + sep + "MM" + sep + "yyyy" },
+			{ "YYMMDD", "yy" + sep + "MM" + sep + "dd" },
+			{ "YYYYMMDD", "yyyy" + sep + "MM" + sep + "dd" },
+			{ "YYDDD", "yyDDD" },
+			{ "YYYYDDD", "yyyyDDD" },
+			{ "YEAR", "yyyy" },
+			{ "MONTHOFYEAR", "M" },
+			{ "DAYOFMONTH", "d" },
+		};
+		for (String[] date : dates) {
+			if (cmd.getOption(date[0]) != null) {
+				emitAssignString(cmd.getOption(date[0]), RUNTIME + ".formatTime(" + abstime + ", \"" + date[1] + "\")", out, false);
+			}
 		}
 		if (cmd.getOption("TIME") != null) {
-			String sep = stripQuotes(cmd.getOption("TIMESEP"), ":");
-			emitAssignString(cmd.getOption("TIME"), RUNTIME + ".formatTime(" + abstime + ", \"HH" + sep + "mm" + sep + "ss\")", out, false);
+			String tsep = timeSeparator(cmd);
+			emitAssignString(cmd.getOption("TIME"), RUNTIME + ".formatTime(" + abstime + ", \"HH" + tsep + "mm" + tsep + "ss\")", out, false);
 		}
 		cmd.setSupportLevel(CicsCommand.SupportLevel.SUPPORTED);
 	}
@@ -398,6 +472,18 @@ public final class CicsCodeGenerator {
 		if (lit.matches()) {
 			String s = lit.group(1) != null ? lit.group(1) : (lit.group(2) != null ? lit.group(2) : lit.group(3));
 			return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+		}
+		// A key or name held in an unsigned DISPLAY numeric item (RIDFLD(ACCT-ID), PIC 9(11)) is its stored digits,
+		// leading zeros included; the numeric getter would give 123 for 00000000123.
+		String baseName = t.toUpperCase(Locale.ROOT).contains(" OF ") ? t.split("(?i)\\s+OF\\s+")[0].trim() : t;
+		SymbolProperties sym = SUBSCRIPTED.matcher(baseName).matches() ? null : lookup(baseName);
+		if (sym != null && !sym.isOccurs() && !sym.isAParentInOccurs()
+				&& sym.getDataUsage() == com.res.java.lib.CobolSymbol.DISPLAY && sym.getPictureString() != null
+				&& sym.getPictureString().matches("(?i)9+(\\(\\d+\\))?")) {
+			String accessor = NameUtil.getJavaName(sym, false);
+			if (accessor.matches("(?s).*\\.get[A-Za-z0-9_]+\\(\\)")) {
+				return accessor.replaceAll("\\(\\)$", "Raw()");
+			}
 		}
 		return "String.valueOf(" + exprOf(t) + ")";
 	}

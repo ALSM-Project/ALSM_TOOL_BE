@@ -379,6 +379,27 @@ public class Main {
 
 	private CobolParser cobolParser = null;
 
+	private static final int MAX_FULL_BUFFER_CHARS = 16 * 1024 * 1024;
+
+	/**
+	 * Size of the char stream buffer for a preprocessed file: its byte length (never fewer than its
+	 * characters) plus headroom, so the whole file fits. Falls back to the default size when the
+	 * length is unknown or the file is too large to hold in memory.
+	 */
+	static int charStreamBufferSize(java.io.InputStream in) {
+		final int defaultSize = 4096;
+		if (!(in instanceof FileInputStream))
+			return defaultSize;
+		try {
+			long length = ((FileInputStream) in).getChannel().size();
+			if (length + 2048 > MAX_FULL_BUFFER_CHARS)
+				return defaultSize;
+			return (int) Math.max(defaultSize, length + 2048);
+		} catch (IOException e) {
+			return defaultSize;
+		}
+	}
+
 	public CompilationUnit parse(RESContext context) {
 
 		CompilationUnit unit;
@@ -388,7 +409,13 @@ public class Main {
 			// DaoNH MOD Start: Support unicode processing
 //			context.setCharStream(new RESCharStream(context.getSourceFile()));
 //			context.setCharStream(new JavaCharStream(context.getSourceFile()));
-			context.setCharStream(new JavaCharStream(context.getSourceIn(), "UTF-8"));		
+			// The preprocessed text carries '# n "file"' marker lines that the char stream strips while
+			// reading. With the default 4 KB ring buffer, a token or marker that straddles a buffer
+			// wrap/expansion was read back shifted, which showed up as a bogus ParseException that
+			// depended on path lengths (so it appeared on Linux but not on the developer's machine).
+			// Holding the whole preprocessed input in the buffer means it never wraps or expands.
+			context.setCharStream(new JavaCharStream(context.getSourceIn(), "UTF-8", 1, 1,
+					charStreamBufferSize(context.getSourceIn())));
 			// DaoNH MOD End: Support unicode processing
 
 			cobolParser = new CobolParser(new CobolParserTokenManager(context.getCharStream()));
